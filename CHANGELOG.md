@@ -5,6 +5,10 @@ heading here is a patch cut automatically for dependency bumps alone; its
 GitHub Release lists them. The chart and the Go module are released
 together at every version.
 
+## v1.33.1
+
+- Dependency updates.
+
 ## v1.33.0
 
 - **`pkg/mesh`: `Tailnet.HubAllowed`, an explicit opt-in for a non-primary tailnet to route the hub network (additive).** The hub stays primary-tailnet-only by default. With the flag set, a non-primary tailnet that lists the hub in `Networks` passes `Validate`; its ACL (for example `ExtraMemberCIDRGrants`) is then the only fence inside the hub's VPC. `Validate` refuses the flag on the primary tailnet and on a tailnet that does not list the hub.
