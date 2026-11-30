@@ -309,6 +309,68 @@ func TestAMILookupIsTheStandardFamilyOnly(t *testing.T) {
 		"the standard images' own prefix is what shuts out al2023-ami-minimal-*")
 }
 
+// An unpinned lookup takes the newest image of the family, so any apply
+// after Amazon publishes one rolls every router. Image.ID pins one image:
+// the lookup keeps the family filters and adds the ID, so an ID outside
+// the family matches nothing and fails at preview.
+func TestAMILookupPinnedID(t *testing.T) {
+	unpinned := amiFilters(t, amiLookupArgs(t, awsRouterTestConfig()))
+	_, has := unpinned["image-id"]
+	assert.False(t, has, "an unpinned lookup must not filter on an image ID")
+
+	c := awsRouterTestConfig()
+	c.Image = ImageConfig{Kernel: "6.18", ID: "ami-0e848dc82b44d822d"}
+
+	filters := amiFilters(t, amiLookupArgs(t, c))
+	assert.Equal(t, []string{"ami-0e848dc82b44d822d"}, filters["image-id"])
+	assert.Equal(t, []string{"al2023-ami-2023.*-kernel-6.18-arm64"}, filters["name"], "the family filter stays")
+	assert.Equal(t, []string{"arm64"}, filters["architecture"])
+	assert.Equal(t, []string{"available"}, filters["state"])
+}
+
+func TestFleetArgsCarryTheImage(t *testing.T) {
+	a := FleetArgs{Image: ImageConfig{Kernel: "6.12", ID: "ami-0123456789abcdef0"}}
+
+	assert.Equal(t, a.Image, a.InstanceConfig(pulumi.IDOutput{}, nil).Image)
+}
+
+func TestValidateImageID(t *testing.T) {
+	cases := map[string]struct {
+		id      string
+		wantErr bool
+	}{
+		"empty":          {},
+		"17 hex digits":  {id: "ami-0e848dc82b44d822d"},
+		"8 hex digits":   {id: "ami-0123abcd"},
+		"wildcard":       {id: "ami-*", wantErr: true},
+		"upper case":     {id: "ami-0E848DC82B44D822D", wantErr: true},
+		"no prefix":      {id: "0e848dc82b44d822d", wantErr: true},
+		"two IDs":        {id: "ami-0e848dc82b44d822d,ami-0123abcd", wantErr: true},
+		"wrong length":   {id: "ami-0123abc", wantErr: true},
+		"snapshot ID":    {id: "snap-0e848dc82b44d822d", wantErr: true},
+		"trailing space": {id: "ami-0123abcd ", wantErr: true},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := ImageConfig{ID: tc.id}.validate()
+			if !tc.wantErr {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "is not an EC2 image ID")
+
+			c := awsRouterTestConfig()
+			c.Image = ImageConfig{ID: tc.id}
+			_, runErr := runRouter(t, c)
+			require.Error(t, runErr, "CreateTailscaleInstance must refuse it too")
+		})
+	}
+}
+
 func TestAMILookupKernelOverride(t *testing.T) {
 	c := awsRouterTestConfig()
 	c.Image = ImageConfig{Kernel: "6.12"}
