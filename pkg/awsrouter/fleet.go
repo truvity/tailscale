@@ -76,6 +76,9 @@ type (
 		// RouterSetupVersion is the release the bootstrap downloads
 		// router-setup.sh from (see TailscaleInstanceConfig).
 		RouterSetupVersion string
+		// Image selects the routers' image (see ImageConfig). The zero
+		// value is the newest image of the family; set Image.ID to pin it.
+		Image ImageConfig
 
 		// Subnets, when set, are subnets of the fleet's own, one per zone:
 		// DeployFleet creates them in the VPC, gives them the route table of
@@ -297,6 +300,7 @@ func (a FleetArgs) InstanceConfig(vpcID pulumi.IDOutput, subnets []pulumi.IDOutp
 		OPKSSH:                  a.OPKSSH,
 		HostCert:                a.HostCert,
 		RouterSetupVersion:      a.RouterSetupVersion,
+		Image:                   a.Image,
 	}
 }
 

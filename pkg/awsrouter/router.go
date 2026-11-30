@@ -99,6 +99,11 @@ const (
 // it lands in carries no wildcard of the caller's.
 var imageKernelPattern = regexp.MustCompile(`^[0-9]{1,3}\.[0-9]{1,3}$`)
 
+// imageIDPattern is the shape ImageConfig.ID accepts: an EC2 image ID,
+// "ami-" and 8 or 17 hex digits, so the filter it lands in carries no
+// wildcard of the caller's.
+var imageIDPattern = regexp.MustCompile(`^ami-([0-9a-f]{8}|[0-9a-f]{17})$`)
+
 // rootVolumeTypes are the EBS volume types RootVolumeConfig.Type
 // accepts: the general-purpose SSD types. A router needs no
 // provisioned IOPS.
@@ -190,7 +195,7 @@ type (
 
 		// Image selects the router's Amazon Linux 2023 image. The zero
 		// value is the newest standard (never minimal) arm64 image on
-		// the DefaultImageKernel kernel line.
+		// the DefaultImageKernel kernel line; ImageConfig.ID pins one.
 		Image ImageConfig
 	}
 
@@ -204,6 +209,13 @@ type (
 		// "6.12"). Empty means DefaultImageKernel. A kernel line Amazon
 		// does not publish fails the lookup at preview.
 		Kernel string
+		// ID pins the image: an "ami-..." ID of the same family (a
+		// standard AL2023 arm64 image on the Kernel line), checked at
+		// preview. Empty means the newest image of the family, so any
+		// apply after Amazon publishes one rolls every router to it with
+		// an instance refresh. With an ID, the image moves only when the
+		// caller changes the ID.
+		ID string
 	}
 
 	// RootVolumeConfig is the router's root EBS volume, on the image's
@@ -327,7 +339,29 @@ func (i ImageConfig) validate() error {
 		return fmt.Errorf("awsrouter: Image.Kernel %q is not a <major>.<minor> kernel line", i.Kernel)
 	}
 
+	if i.ID != "" && !imageIDPattern.MatchString(i.ID) {
+		return fmt.Errorf("awsrouter: Image.ID %q is not an EC2 image ID (ami- and 8 or 17 hex digits)", i.ID)
+	}
+
 	return nil
+}
+
+// filters are the lookup's EC2 filters: the family (name and
+// architecture), available images only, and, with ID, that one image.
+// A pinned ID outside the family matches nothing, so the lookup fails at
+// preview instead of booting an image the family excludes.
+func (i ImageConfig) filters() []ec2.GetAmiFilter {
+	filters := []ec2.GetAmiFilter{
+		{Name: "name", Values: []string{i.nameFilter()}},
+		{Name: "architecture", Values: []string{hostCertArch}},
+		{Name: "state", Values: []string{"available"}},
+	}
+
+	if i.ID != "" {
+		filters = append(filters, ec2.GetAmiFilter{Name: "image-id", Values: []string{i.ID}})
+	}
+
+	return filters
 }
 
 // baseName is the AWS-visible name stem. These live in one shared AWS
@@ -396,19 +430,20 @@ func CreateTailscaleInstance(
 		return nil, fmt.Errorf("get caller identity: %w", err)
 	}
 
-	// Look up the newest standard Amazon Linux 2023 ARM64 AMI on one
-	// kernel line (see ImageConfig): never a minimal image, which lacks
-	// the AWS CLI the join needs.
+	// Look up the standard Amazon Linux 2023 ARM64 AMI on one kernel
+	// line (see ImageConfig): the pinned ID, else the newest; never a
+	// minimal image, which lacks the AWS CLI the join needs.
 	ami, err := ec2.LookupAmi(c, &ec2.LookupAmiArgs{
 		Owners:     []string{"amazon"},
 		MostRecent: pulumi.BoolRef(true),
-		Filters: []ec2.GetAmiFilter{
-			{Name: "name", Values: []string{config.Image.nameFilter()}},
-			{Name: "architecture", Values: []string{hostCertArch}},
-			{Name: "state", Values: []string{"available"}},
-		},
+		Filters:    config.Image.filters(),
 	}, pulumi.Provider(awsProvider))
 	if err != nil {
+		if config.Image.ID != "" {
+			return nil, fmt.Errorf("lookup AL2023 ARM64 AMI %s (Image.ID): not an available standard AL2023 arm64 image on kernel line %s: %w",
+				config.Image.ID, config.Image.kernel(), err)
+		}
+
 		return nil, fmt.Errorf("lookup AL2023 ARM64 AMI: %w", err)
 	}
 

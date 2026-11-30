@@ -5,6 +5,10 @@ heading here is a patch cut automatically for dependency bumps alone; its
 GitHub Release lists them. The chart and the Go module are released
 together at every version.
 
+## v1.34.0
+
+- **`pkg/awsrouter`: `ImageConfig.ID` pins the routers' image, and `FleetArgs.Image` carries `ImageConfig` (additive).** Until now the lookup always took the newest standard AL2023 arm64 image on the kernel line. So any apply after Amazon published a new image rolled every router to it with an instance refresh, whatever the apply was for. With `ID` set (`ami-` and 8 or 17 hex digits), the lookup keeps the family filters and adds that one image ID. The image then changes only when the caller changes the ID, and an ID outside the family (another kernel line, a minimal or x86_64 image) matches nothing and fails at preview. `FleetArgs.Image` passes `Kernel` and `ID` to the fleet, which used to take the defaults only. Empty, the default, behaves as before.
+
 ## v1.33.1
 
 - Dependency updates.
