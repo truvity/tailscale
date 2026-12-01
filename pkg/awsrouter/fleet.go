@@ -73,6 +73,10 @@ type (
 		// inputs (see NewOPKSSH and NewHostCert); nil is off.
 		OPKSSH   *OPKSSHConfig
 		HostCert *HostCertConfig
+		// DisableSSH turns SSH off on every router of the fleet: no sshd,
+		// no ec2-instance-connect (see TailscaleInstanceConfig.DisableSSH).
+		// Refused together with OPKSSH or HostCert. false is the default.
+		DisableSSH bool
 		// RouterSetupVersion is the release the bootstrap downloads
 		// router-setup.sh from (see TailscaleInstanceConfig).
 		RouterSetupVersion string
@@ -299,6 +303,7 @@ func (a FleetArgs) InstanceConfig(vpcID pulumi.IDOutput, subnets []pulumi.IDOutp
 		PermissionsBoundaryName: a.PermissionsBoundaryName,
 		OPKSSH:                  a.OPKSSH,
 		HostCert:                a.HostCert,
+		DisableSSH:              a.DisableSSH,
 		RouterSetupVersion:      a.RouterSetupVersion,
 		Image:                   a.Image,
 	}
@@ -334,6 +339,7 @@ func DeployFleet(ctx *pulumi.Context, logger *slog.Logger, provider *aws.Provide
 		slog.Int("desired", args.Desired),
 		slog.Bool("opkssh", args.OPKSSH != nil),
 		slog.Bool("host_cert", args.HostCert != nil),
+		slog.Bool("disable_ssh", args.DisableSSH),
 	)...)
 
 	vpc, err := ec2.LookupVpc(ctx, &ec2.LookupVpcArgs{

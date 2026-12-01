@@ -5,7 +5,10 @@
 // tagged auth key from an SSM parameter the caller wrote
 // (pkg/tailnet NewRouterKey → the caller's SSM write).
 //
-// SSH is off by default: no key pair, no port in the security group.
+// SSH is off by default: no key pair, no port in the security group. That
+// is the network side only: the image's own sshd still runs, and over the
+// tailnet interface (firewalld's trusted zone) it listens. DisableSSH
+// switches the daemon off too: no sshd, no ec2-instance-connect.
 // Two independent login paths turn it on, either alone or both:
 // TrustedUserCAKeys and AuthorizedPrincipals admit OpenSSH user
 // certificates from those CAs only (ssh.go), and OPKSSH admits OIDC
@@ -176,6 +179,18 @@ type (
 		// exactly as it did before this input existed.
 		HostCert *HostCertConfig
 
+		// DisableSSH turns SSH off on the router altogether: the bootstrap
+		// removes ec2-instance-connect, stops, disables and masks sshd and
+		// takes the ssh service out of the public firewalld zone, so
+		// nothing listens on port 22, over the tailnet interface included.
+		// Without it a router that sets none of the login paths above
+		// still runs the image's sshd, and tailscale0 sits in the trusted
+		// firewalld zone. false (the default): the user data renders
+		// exactly as it did before this input existed. Requires no
+		// TrustedUserCAKeys, no OPKSSH and no HostCert: a login path on a
+		// host without sshd is a mistake, refused at preview.
+		DisableSSH bool
+
 		// RouterSetupVersion is the truvity/tailscale release this
 		// router's bootstrap downloads router-setup.sh from — normally
 		// the exact version the caller's own go.mod pins (bootstrap.go).
@@ -264,6 +279,7 @@ type (
 		// SSHUserCA.TrustedUserCAKeys is rendered. nil when CABundle is
 		// empty.
 		HostCertCABundleLines []string
+		DisableSSH            bool   // SSH_OFF: sshd stopped and masked; rendered only when true
 		SetupScriptURL        string // where the bootstrap downloads router-setup.sh from
 		SetupScriptSHA256     string // pinned digest; a mismatch is refused, fail closed
 	}
@@ -404,6 +420,10 @@ func CreateTailscaleInstance(
 	}
 
 	if err := config.validateHostCert(); err != nil {
+		return nil, err
+	}
+
+	if err := config.validateDisableSSH(); err != nil {
 		return nil, err
 	}
 
@@ -743,6 +763,7 @@ func buildTailscaleUserData(config TailscaleInstanceConfig) string {
 		HostCertSHA256:            config.hostCertArtifactSHA256(),
 		HostCertPrincipalPatterns: config.hostCertPrincipalPatterns(),
 		HostCertCABundleLines:     config.hostCertCABundleLines(),
+		DisableSSH:                config.DisableSSH,
 		SetupScriptURL:            RouterSetupURL(config.RouterSetupVersion),
 		SetupScriptSHA256:         RouterSetupSHA256(),
 	}); err != nil {
