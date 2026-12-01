@@ -95,6 +95,9 @@ write_files:
       OPKSSH_SELINUX_SHA256="{{ .OPKSSH.SELinuxModuleSHA256 }}"
 {{- end }}
       HOST_CERT="{{ if .HostCert }}true{{ else }}false{{ end }}"
+{{- if .DisableSSH }}
+      SSH_OFF="true"
+{{- end }}
 {{- if .HostCert }}
       HOST_CERT_ARTIFACT_VERSION="{{ .HostCert.ArtifactVersion }}"
       HOST_CERT_ARTIFACT_SHA256="{{ .HostCertSHA256 }}"

@@ -6,7 +6,8 @@
 # opkssh OIDC sign-in (opkssh.go) — either of which gets the SSH login
 # lockdown — and optional SSH host certificates via truvity/openbao's
 # cmd/openbao-hostcert (hostcert.go): signed once as soon as the router
-# is on the tailnet, then renewed by a timer.
+# is on the tailnet, then renewed by a timer — or, with SSH_OFF, no SSH at
+# all: sshd and ec2-instance-connect gone.
 #
 # GENERIC and VERSION-PINNED. Every router — any environment, any
 # tailnet, with or without the optional features — downloads this SAME
@@ -62,6 +63,12 @@ own() { chown "$1" "$2" 2>/dev/null || true; }
 pkg_remove() { dnf remove -y "$@" || true; }
 svc_enable_now() { systemctl enable --now "$@"; }
 svc_restart() { systemctl restart "$@"; }
+# svc_disable_now stops and disables units; a unit that does not exist
+# (sshd.socket on an image that has none) is not an error.
+svc_disable_now() { systemctl disable --now "$@" 2>/dev/null || true; }
+# svc_mask keeps anything — cloud-init, a socket, an admin — from starting
+# the units again.
+svc_mask() { systemctl mask "$@"; }
 svc_reload_or_restart() { systemctl reload "$1" 2>/dev/null || systemctl restart "$1"; }
 fw() { firewall-cmd "$@"; }
 time_step() {
@@ -464,6 +471,26 @@ EOF
   chmod 0600 "$ROOT/etc/ssh/sshd_config.d/10-ssh-login.conf"
 }
 
+# ── SSH off (SSH_OFF) — no sshd on this router at all ──────────────────
+#
+# A router with none of the login paths above still runs the image's own
+# sshd, and tailscale0 sits in firewalld's trusted zone, so port 22 is open
+# over the tailnet; ec2-instance-connect, where the image ships it, adds a
+# key-push path to the same daemon. SSH_OFF removes all of it: the package,
+# the units (stopped, disabled, masked) and the firewall service. Break-glass
+# is replacing the instance. Default (unset or "false"): none of this runs.
+
+ssh_off_enabled() {
+  [ "${SSH_OFF:-false}" = "true" ]
+}
+
+setup_ssh_off() {
+  pkg_remove ec2-instance-connect ec2-instance-connect-selinux
+  svc_disable_now sshd.service sshd.socket
+  svc_mask sshd.service sshd.socket
+  log "ssh off: sshd stopped and masked"
+}
+
 # ── SSH user certificates (ssh.go) — additive, never touched by opkssh ─
 
 setup_ssh_user_ca() {
@@ -783,6 +810,10 @@ main() {
   write_static_files
   write_join_script
 
+  if ssh_off_enabled; then
+    setup_ssh_off
+  fi
+
   if ssh_login_enabled; then
     setup_ssh_login
   fi
@@ -811,7 +842,7 @@ main() {
   fw --permanent --zone=public --add-port="$WIREGUARD_PORT"/udp
   fw --permanent --zone=public --add-masquerade
   fw --permanent --zone=trusted --add-interface=tailscale0
-  if ssh_login_enabled; then
+  if ssh_login_enabled || ssh_off_enabled; then
     fw --permanent --zone=public --remove-service=ssh
   fi
   fw --reload
