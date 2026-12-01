@@ -5,7 +5,7 @@ heading here is a patch cut automatically for dependency bumps alone; its
 GitHub Release lists them. The chart and the Go module are released
 together at every version.
 
-## Unreleased
+## v1.34.1
 
 - **`pkg/awsrouter`: `DisableSSH`, a switch that turns SSH off on the routers altogether (additive; set on `FleetArgs` or `TailscaleInstanceConfig`).** A router with no login path set was never SSH-free: the security group has no port 22, but the image's sshd still runs and listens over the tailnet interface (firewalld's trusted zone), and the ec2-instance-connect package stays installed. With `DisableSSH`, `router-setup.sh` removes ec2-instance-connect, stops, disables and masks `sshd.service` and `sshd.socket`, and takes the ssh service out of the public firewalld zone. The input is refused together with `TrustedUserCAKeys`, `OPKSSH` or `HostCert`, which all log in to the daemon this removes. The user data gains one line, `SSH_OFF="true"`, only when the switch is set, so a fleet that leaves it unset keeps its launch template byte for byte. `router-setup.sh` changes, so a consumer that sets it bumps `RouterSetupVersion` to the release that carries it. The way into a router without SSH is to replace the instance.
 
