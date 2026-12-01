@@ -39,3 +39,6 @@ jobs:
       token-source: access-roster
       access-roster-issuer: ${{ vars.ACCESS_ROSTER_ISSUER }}
       github-app: truvity-ci-automation
+      # Every patch goes through a release PR that a person approves, so a
+      # bot tag (which Kargo promotes) never lands without one.
+      changelog-heading: always
