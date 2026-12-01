@@ -176,6 +176,14 @@ type (
 		// exactly as it did before this input existed.
 		HostCert *HostCertConfig
 
+		// HostCertMetrics, with HostCert enabled, makes the router push
+		// each host-certificate sign result to a metrics endpoint — see
+		// HostCertMetricsConfig. It also gives the router's role read
+		// access to the one SSM parameter holding the push's bearer
+		// token. nil (the default): nothing is pushed, and the user data
+		// and the role render exactly as before this input existed.
+		HostCertMetrics *HostCertMetricsConfig
+
 		// RouterSetupVersion is the truvity/tailscale release this
 		// router's bootstrap downloads router-setup.sh from — normally
 		// the exact version the caller's own go.mod pins (bootstrap.go).
@@ -264,8 +272,12 @@ type (
 		// SSHUserCA.TrustedUserCAKeys is rendered. nil when CABundle is
 		// empty.
 		HostCertCABundleLines []string
-		SetupScriptURL        string // where the bootstrap downloads router-setup.sh from
-		SetupScriptSHA256     string // pinned digest; a mismatch is refused, fail closed
+		// HostCertMetrics is the sign-result push (hostcert.go); nil: none.
+		HostCertMetrics   *HostCertMetricsConfig
+		Environment       string // the "env" label of the pushed samples
+		Tailnet           string // the "tailnet" label of the pushed samples
+		SetupScriptURL    string // where the bootstrap downloads router-setup.sh from
+		SetupScriptSHA256 string // pinned digest; a mismatch is refused, fail closed
 	}
 )
 
@@ -404,6 +416,10 @@ func CreateTailscaleInstance(
 	}
 
 	if err := config.validateHostCert(); err != nil {
+		return nil, err
+	}
+
+	if err := config.validateHostCertMetrics(); err != nil {
 		return nil, err
 	}
 
@@ -716,11 +732,31 @@ func rolePolicies(config TailscaleInstanceConfig, accountID string) ([]asg.Inlin
 	// Manager shell. Break-glass is replacing the instance; diagnosis is
 	// the serial console output (docs/safety.md, "Routers: access,
 	// diagnosis and break-glass").
-	return []asg.InlinePolicy{
+	policies := []asg.InlinePolicy{
 		fixed("ssm-auth-key", ssmPolicy),
 		fixed("kms-decrypt-ssm", kmsPolicy),
 		fixed("asg-lifecycle-hook", asgPolicy),
-	}, nil
+	}
+
+	// The bearer token of the host-certificate metrics push: read access to
+	// that one parameter. The kms-decrypt-ssm policy above already decrypts
+	// a SecureString under the account's default SSM key.
+	if m := config.hostCertMetricsParams(); m != nil {
+		metricsPolicy, err := doc(map[string]any{
+			iamAction: []string{"ssm:GetParameter"},
+			iamResource: fmt.Sprintf(
+				"arn:aws:ssm:%s:%s:parameter%s",
+				config.Region, accountID, m.TokenSSMPath,
+			),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("marshal host-certificate metrics policy: %w", err)
+		}
+
+		policies = append(policies, fixed("ssm-hostcert-metrics-token", metricsPolicy))
+	}
+
+	return policies, nil
 }
 
 func buildTailscaleUserData(config TailscaleInstanceConfig) string {
@@ -743,6 +779,9 @@ func buildTailscaleUserData(config TailscaleInstanceConfig) string {
 		HostCertSHA256:            config.hostCertArtifactSHA256(),
 		HostCertPrincipalPatterns: config.hostCertPrincipalPatterns(),
 		HostCertCABundleLines:     config.hostCertCABundleLines(),
+		HostCertMetrics:           config.hostCertMetricsParams(),
+		Environment:               config.Environment,
+		Tailnet:                   config.Tailnet,
 		SetupScriptURL:            RouterSetupURL(config.RouterSetupVersion),
 		SetupScriptSHA256:         RouterSetupSHA256(),
 	}); err != nil {

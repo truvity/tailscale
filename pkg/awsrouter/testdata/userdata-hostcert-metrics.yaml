@@ -1,0 +1,136 @@
+#cloud-config
+# Tailscale subnet router — cloud-init BOOTSTRAP.
+#
+# This file is deliberately small: everything it used to do directly
+# (chrony, audit, journald, sshd hardening, the tailnet join, the
+# optional SSH user-certificate and opkssh sign-in) now lives in
+# router-setup.sh, a single generic, version-pinned script every router
+# downloads and checksum-verifies before running — see
+# bootstrap.go/router-setup.sh and docs/safety.md ("The bootstrap
+# split"). This file's own job is: install the packages router-setup.sh
+# needs, write this router's own small per-router values and feature
+# flags, then fetch, verify and run it.
+#
+# Template variables populated by Go: Region, AdvertiseRoutes,
+# SSMAuthKeyPath, WireGuardPort, PrimaryInterface, ASGName,
+# LifecycleHookName, SetupScriptURL, SetupScriptSHA256, SSHUserCA,
+# OPKSSH.
+
+# ── First-boot patching: deliberately ABSENT ─────────────────────────
+# package_update/package_upgrade at first boot OOM-kills cloud-init on
+# t4g.nano (512MB): the AL2023 dnf metadata+upgrade pass exceeds RAM, the
+# kernel kills cloud-final, and everything downstream (package install,
+# runcmd, lifecycle-hook completion) dies with it. Patching is handled by
+# dnf-automatic + router-setup.sh's nightly update/reboot script instead,
+# which run with router-setup.sh's swap file already active.
+
+# ── Swap: router-setup.sh, not cloud-init ────────────────────────────
+# cloud-init's `swap:` module writes its file unconditionally and fails
+# with ENOSPC on a small root volume. router-setup.sh creates the swap
+# file only when the root filesystem has room for it, and logs a skip
+# otherwise (the root volume itself is sized by the launch template).
+
+# ── Timezone ─────────────────────────────────────────────────────────
+# Explicit UTC — documents intent, avoids DST ambiguity.
+timezone: UTC
+
+# ── Packages ─────────────────────────────────────────────────────────
+# Declarative package installation — runs before runcmd. router-setup.sh
+# itself installs nothing beyond this list (plus tailscale, from the
+# repo file it writes, on the join's own critical path).
+packages:
+  # ISO 27001 A.8.17 — clock synchronization (defensive; AL2023 includes chrony)
+  - chrony
+  # ISO 27001 A.12.4 — audit logging and file integrity monitoring
+  - audit
+  # ISO 27001 A.8.8 — automatic security updates
+  - dnf-automatic
+  # Provides needs-restarting for reboot-required detection
+  - dnf-utils
+  # Network security — host firewall
+  - firewalld
+  # Debug tools — installed declaratively, non-critical
+  - bind-utils
+  - nmap-ncat
+  - tcpdump
+  - traceroute
+
+# ── Boot-time recovery hook ──────────────────────────────────────────
+# bootcmd runs EVERY boot (before write_files on the first boot, where it
+# no-ops). Recent AL2023 images reboot mid-first-boot to apply a SELinux
+# kernel-cmdline change, SIGTERM-ing cloud-init's package/runcmd phases;
+# their run-once semaphores are consumed, so the join would never happen.
+# The join lives in an idempotent systemd unit (written by
+# router-setup.sh) started here on every boot.
+bootcmd:
+  - [ sh, -c, "systemctl daemon-reload && systemctl enable --now --no-block tailscale-join.service || true" ]
+
+# ── Configuration files ──────────────────────────────────────────────
+# Written before runcmd. Everything here is either this router's own
+# small values (router.env) or a small literal per-router file
+# router-setup.sh stages into its final, correctly-owned location —
+# never the bulk of what actually configures the router.
+write_files:
+  - path: /etc/tailscale-router/router.env
+    permissions: "0600"
+    content: |
+      REGION="eu-west-1"
+      ADVERTISE_ROUTES="10.0.0.0/16,10.1.0.0/16"
+      SSM_AUTH_KEY_PATH="/tailscale/acme/auth-key"
+      WIREGUARD_PORT="41641"
+      PRIMARY_INTERFACE="ens5"
+      ASG_NAME="example-tailscale-acme"
+      LIFECYCLE_HOOK_NAME="example-tailscale-acme-launch"
+      SSH_USER_CA="false"
+      OPKSSH="false"
+      HOST_CERT="true"
+      HOST_CERT_ARTIFACT_VERSION="0.13.0"
+      HOST_CERT_ARTIFACT_SHA256="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      HOST_CERT_ADDRESS="https://openbao.example.internal"
+      HOST_CERT_NAMESPACE="example"
+      HOST_CERT_AUTH_MOUNT="aws"
+      HOST_CERT_AUTH_ROLE="router-host"
+      HOST_CERT_SERVER_ID_HEADER="example-openbao-aws-host"
+      HOST_CERT_SSH_MOUNT="ssh-host"
+      HOST_CERT_SSH_ROLE="router"
+      HOST_CERT_PRINCIPAL_PATTERNS="ip-10-0-*.tailnet.example.ts.net,ip-10-1-*.tailnet.example.ts.net"
+      HOST_CERT_METRICS_URL="https://metrics.example.internal/api/v1/import/prometheus"
+      HOST_CERT_METRICS_TOKEN_SSM_PATH="/tailscale/acme/hostcert-metrics-token"
+      HOST_CERT_METRICS_ENV="example"
+      HOST_CERT_METRICS_TAILNET="acme"
+
+  # hostcert.go: the OpenBAO server's CA bundle, staged for
+  # router-setup.sh to pass as openbao-hostcert's --ca-cert. Absent
+  # entirely when HostCert.CABundle is empty (the OS trust store
+  # alone) — router-setup.sh checks for this file, not a flag.
+  - path: /etc/tailscale-router/hostcert-ca.pem
+    permissions: "0644"
+    content: |
+      -----BEGIN CERTIFICATE-----
+      MIIBWzCCAQGgAwIBAgIBATAKBggqhkjOPQQDAjAVMRMwEQYDVQQKEwpFeGFtcGxl
+      IENBMB4XDTI2MDEwMTAwMDAwMFoXDTM2MDEwMTAwMDAwMFowFTETMBEGA1UEChMK
+      RXhhbXBsZSBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABL6fdpIQMq0bdKis
+      TFXqqnU49pjkir8d+1xH5sVrqlFYiylvmEchrvWy3iN2/GaLmZxcKqXgep53fwG/
+      IADH1JSjQjBAMA4GA1UdDwEB/wQEAwIChDAPBgNVHRMBAf8EBTADAQH/MB0GA1Ud
+      DgQWBBT6otk0hCrB+07wNy597W6qWfFmyTAKBggqhkjOPQQDAgNIADBFAiEAt/1c
+      QoOIFM2vdApUw6yOcYxkK8v4E3UZhSv+IFuWUn4CIHhK3QCy/atdEF5cEprFyFE0
+      9nqDCf7K1cVNkX6NjJ07
+      -----END CERTIFICATE-----
+
+# ── Runtime commands ─────────────────────────────────────────────────
+runcmd:
+  # Fail closed: a download failure or a checksum mismatch aborts before
+  # router-setup.sh ever runs as root, leaving only this small bootstrap
+  # applied (timezone, packages) — never a half-verified script.
+  - curl -fsSL -o /usr/local/sbin/router-setup.sh "https://github.com/truvity/tailscale/releases/download/v1.11.0/router-setup-v1.11.0.sh"
+  - |
+    echo "957011dd33de73722c9a3eb719a88d987dabe954f6678b512c2bf3a29e008c5a  /usr/local/sbin/router-setup.sh" | sha256sum -c - || { echo "router-setup checksum fail"; exit 0; }
+  - chmod 0755 /usr/local/sbin/router-setup.sh
+  - /usr/local/sbin/router-setup.sh || echo "router-setup fail"
+
+  # ── Tailscale join ──────────────────────────────────────────────
+  # router-setup.sh wrote the join script and its systemd unit; enabling
+  # it here (as bootcmd also does on every later boot) survives the
+  # AL2023 first-boot SELinux reboot the same way it always has.
+  - systemctl daemon-reload
+  - systemctl enable --now --no-block tailscale-join.service

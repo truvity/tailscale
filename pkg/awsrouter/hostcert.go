@@ -83,6 +83,95 @@ func (c TailscaleInstanceConfig) hostCertCABundleLines() []string {
 // compile unchanged.
 type HostCertConfig = hostaccess.HostCertConfig
 
+// HostCertMetricsConfig configures the optional push of each host-certificate
+// sign result to a metrics endpoint. It takes effect only with HostCert
+// enabled, and nil (the default) is off: the user data, the script's files
+// and the role's policies are then exactly what they were before this input
+// existed.
+//
+// After EVERY sign attempt (the boot one that tailscale-join.sh makes, and
+// every run of openbao-hostcert.service) the router POSTs four samples in the
+// Prometheus text exposition format to URL, which is VictoriaMetrics'
+// `/api/v1/import/prometheus` shape (a vmauth or gateway in front of it may
+// own the path):
+//
+//	router_hostcert_sign_success{...}                1 or 0, this attempt
+//	router_hostcert_last_success_timestamp_seconds   unix time of the last
+//	                                                 success (absent until one)
+//	router_hostcert_expiry_timestamp_seconds         end of the certificate now
+//	                                                 on disk (absent without one)
+//	router_hostcert_installed_timestamp_seconds      when this instance set the
+//	                                                 renewal up, the age a router
+//	                                                 that never signs is held to
+//
+// each labelled env, tailnet, instance (the EC2 instance id) and hostname (the
+// router's tailnet DNS name). The push is best-effort and never changes the
+// sign step's result: a short timeout, a missing token or an unreachable
+// endpoint is logged and ignored. The bearer token is read from SSM Parameter
+// Store at every push, with the instance role, and is never written to disk.
+type HostCertMetricsConfig struct {
+	// URL is the full https URL samples are POSTed to, no trailing slash and
+	// no query. The TLS certificate is verified against HostCert.CABundle
+	// when set, else the OS roots. Required.
+	URL string
+	// TokenSSMPath is the SSM parameter holding the bearer token, an
+	// absolute path ("/tailscale/<tailnet>/hostcert-metrics-token"). The
+	// router's role gets read access to this one parameter. Required.
+	TokenSSMPath string
+}
+
+// hostCertMetricsPathPattern is an SSM parameter path: absolute, plain tokens
+// only (it lands in a sourced env file and in an IAM resource ARN).
+var hostCertMetricsPathPattern = regexp.MustCompile(`^(/[A-Za-z0-9._-]+)+$`)
+
+// hostCertMetricsURLPattern admits no shell metacharacter, quote, space or
+// query: the URL is written to an env file and handed to curl.
+var hostCertMetricsURLPattern = regexp.MustCompile(`^https://[A-Za-z0-9._~:/%@-]+$`)
+
+// validateHostCertMetrics reports the first error in the metrics inputs. nil
+// is always valid. It is refused without an enabled HostCert (nothing would
+// be signed, so nothing would be pushed) and when the router's Environment
+// or Tailnet, which become labels, is not a plain token.
+func (c TailscaleInstanceConfig) validateHostCertMetrics() error {
+	m := c.HostCertMetrics
+	if m == nil {
+		return nil
+	}
+
+	if c.HostCert == nil || !c.HostCert.Enabled {
+		return errors.New("awsrouter: HostCertMetrics is set but HostCert is not enabled: no host certificate would be signed")
+	}
+
+	if err := validateHTTPSURL(m.URL); err != nil || !hostCertMetricsURLPattern.MatchString(m.URL) || strings.Contains(m.URL, "?") {
+		return fmt.Errorf("awsrouter: HostCertMetrics.URL %q is not a plain https URL without a trailing slash or query", m.URL)
+	}
+
+	if !hostCertMetricsPathPattern.MatchString(m.TokenSSMPath) {
+		return fmt.Errorf("awsrouter: HostCertMetrics.TokenSSMPath %q is not an absolute SSM parameter path of plain tokens", m.TokenSSMPath)
+	}
+
+	for _, f := range []struct{ name, value string }{
+		{"Environment", c.Environment},
+		{"Tailnet", c.Tailnet},
+	} {
+		if !opksshTokenPattern.MatchString(f.value) {
+			return fmt.Errorf("awsrouter: HostCertMetrics needs a plain %s for its label, got %q", f.name, f.value)
+		}
+	}
+
+	return nil
+}
+
+// hostCertMetricsParams is the template's view of the metrics input, or nil
+// when it is off. Call validateHostCertMetrics first.
+func (c TailscaleInstanceConfig) hostCertMetricsParams() *HostCertMetricsConfig {
+	if c.HostCert == nil || !c.HostCert.Enabled {
+		return nil
+	}
+
+	return c.HostCertMetrics
+}
+
 // hostCertArch is the one GOARCH this package ever deploys — AL2023
 // ARM64: router.go's LookupAmi filters on this very architecture (and
 // ImageConfig's name filter ends "-arm64"), so it admits nothing else.

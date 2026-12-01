@@ -106,6 +106,12 @@ write_files:
       HOST_CERT_SSH_MOUNT="{{ .HostCert.SSHMount }}"
       HOST_CERT_SSH_ROLE="{{ .HostCert.SSHRole }}"
       HOST_CERT_PRINCIPAL_PATTERNS="{{ .HostCertPrincipalPatterns }}"
+{{- if .HostCertMetrics }}
+      HOST_CERT_METRICS_URL="{{ .HostCertMetrics.URL }}"
+      HOST_CERT_METRICS_TOKEN_SSM_PATH="{{ .HostCertMetrics.TokenSSMPath }}"
+      HOST_CERT_METRICS_ENV="{{ .Environment }}"
+      HOST_CERT_METRICS_TAILNET="{{ .Tailnet }}"
+{{- end }}
 {{- end }}
 {{- if .SSHUserCA }}
 

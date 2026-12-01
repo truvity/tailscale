@@ -117,7 +117,7 @@
         "Name": "example-tailscale-other"
       },
       "updateDefaultVersion": true,
-      "userData": "sha256:a50a9501af81bd22497e607be5c96184d21f1fae1b89612e97aab0ebe717369e"
+      "userData": "sha256:d41d95aaffa30dce1dffc775584415af1fb16153d1a4e84a6fd5fffb6aaafd4e"
     },
     "name": "other-tailscale-lt",
     "parent": "pulumi:pulumi:Stack::p-s",

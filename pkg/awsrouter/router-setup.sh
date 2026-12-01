@@ -688,10 +688,18 @@ set -uo pipefail
 ENV_FILE=/etc/openbao-hostcert/hostcert.env
 DROP_IN=/etc/ssh/sshd_config.d/70-hostcert.conf
 RUN=/usr/local/sbin/openbao-hostcert-run.sh
+PUSH=/usr/local/sbin/openbao-hostcert-push.sh
 ATTEMPTS=3
 TIMEOUT=45
 BACKOFF=5
 log() { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') openbao-hostcert-boot: $*"; }
+# The sign result to the metrics endpoint (hostcert.go HostCertMetrics): once,
+# after the last attempt, never inside an attempt's timeout, and bounded and
+# fail-safe like everything here. A router without the push has no such file.
+push() {
+  [ -x "$PUSH" ] || return 0
+  timeout 40 "$PUSH" "$1" || true
+}
 # No drop-in: setup_hostcert rolled back (sshd -t failed), and sshd
 # would not serve a certificate anyway.
 if [ ! -f "$DROP_IN" ] || [ ! -r "$ENV_FILE" ]; then
@@ -709,6 +717,7 @@ done <"$ENV_FILE"
 for attempt in $(seq 1 "$ATTEMPTS"); do
   if timeout "$TIMEOUT" "$RUN"; then
     log "host certificate signed at boot (attempt $attempt/$ATTEMPTS)"
+    push 0
     exit 0
   fi
   log "attempt $attempt/$ATTEMPTS failed"
@@ -717,6 +726,7 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   fi
 done
 log "host certificate NOT signed at boot; sshd serves the plain host key until openbao-hostcert.timer renews it"
+push 1
 exit 0
 EOF
   chmod 0755 "$ROOT/usr/local/sbin/openbao-hostcert-boot.sh"
@@ -759,6 +769,10 @@ Unit=openbao-hostcert.service
 WantedBy=timers.target
 EOF
 
+  if [ -n "${HOST_CERT_METRICS_URL:-}" ]; then
+    setup_hostcert_metrics
+  fi
+
   cat >"$c" <<'EOF'
 HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
 EOF
@@ -770,6 +784,154 @@ EOF
     log "sshd -t failed"
     rm -f "$c"
   fi
+}
+
+# ── The sign result, pushed to a metrics endpoint (hostcert.go) ────────
+# Called by setup_hostcert when HostCertMetrics is set. After EVERY sign
+# attempt (openbao-hostcert.service's ExecStopPost, and the boot signer's
+# last attempt) openbao-hostcert-push.sh POSTs the result and the
+# certificate's dates to the endpoint, in the Prometheus text format, with
+# the router's own bearer token read from SSM. Best-effort by construction:
+# every step is bounded, every failure is logged and ignored, and it never
+# changes the sign step's own exit status (it runs AFTER the sign, from
+# ExecStopPost with a "-" prefix, and from the boot signer behind "|| true").
+# The token is read at every push and never written to disk.
+setup_hostcert_metrics() {
+  local state ca_line
+  state="$ROOT/var/lib/openbao-hostcert"
+  mkdir -p "$state"
+  chmod 0700 "$state"
+
+  # When this instance set the renewal up: the age a router that never
+  # signs is held to (a replaced instance starts its own clock). Written
+  # once; cloud-init runs this script once per instance.
+  if [ ! -s "$state/installed" ]; then
+    date +%s >"$state/installed"
+  fi
+
+  ca_line=""
+  if [ -f "$ROOT/etc/openbao-hostcert/ca.pem" ]; then
+    ca_line="METRICS_CA_CERT=/etc/openbao-hostcert/ca.pem"
+  fi
+
+  cat >"$ROOT/etc/openbao-hostcert/metrics.env" <<EOF
+METRICS_URL=$HOST_CERT_METRICS_URL
+METRICS_TOKEN_SSM_PATH=$HOST_CERT_METRICS_TOKEN_SSM_PATH
+METRICS_ENV=$HOST_CERT_METRICS_ENV
+METRICS_TAILNET=$HOST_CERT_METRICS_TAILNET
+METRICS_REGION=$REGION
+$ca_line
+EOF
+  chmod 0600 "$ROOT/etc/openbao-hostcert/metrics.env"
+
+  cat >"$ROOT/usr/local/sbin/openbao-hostcert-push.sh" <<'EOF'
+#!/bin/bash
+# openbao-hostcert-push.sh [0|nonzero]: push one host-certificate sign result
+# (0 = signed; no argument: systemd's $SERVICE_RESULT from ExecStopPost).
+# Always exits 0; see router-setup.sh's setup_hostcert_metrics.
+set -uo pipefail
+ENV_FILE=/etc/openbao-hostcert/metrics.env
+STATE_DIR=/var/lib/openbao-hostcert
+CERT=/etc/ssh/ssh_host_ed25519_key-cert.pub
+log() { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') openbao-hostcert-push: $*"; }
+# A label value: nothing but a plain token's characters.
+clean() { printf '%s' "$1" | tr -cd 'A-Za-z0-9._:-'; }
+num() { case "$1" in '' | *[!0-9]*) echo "" ;; *) echo "$1" ;; esac; }
+
+push() {
+  local rc success now last_success installed expiry valid instance host token labels body code
+  local imds line
+  local ca_arg=()
+  if [ $# -ge 1 ]; then
+    rc="$1"
+  elif [ "${SERVICE_RESULT:-}" = "success" ]; then
+    rc=0
+  else
+    rc=1
+  fi
+  success=0
+  [ "$rc" = "0" ] && success=1
+
+  METRICS_URL="" METRICS_TOKEN_SSM_PATH="" METRICS_ENV="" METRICS_TAILNET="" METRICS_REGION="" METRICS_CA_CERT=""
+  if [ ! -r "$ENV_FILE" ]; then
+    log "skipped: the sign-result push is not configured"
+    return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      METRICS_*=*) printf -v "${line%%=*}" '%s' "${line#*=}" ;;
+    esac
+  done <"$ENV_FILE"
+
+  now=$(date +%s)
+
+  # The last success is state, not a measurement: it is written when a sign
+  # succeeds and re-sent with every later push.
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  if [ "$success" = "1" ]; then
+    printf '%s\n' "$now" >"$STATE_DIR/last-success.tmp" 2>/dev/null \
+      && mv -f "$STATE_DIR/last-success.tmp" "$STATE_DIR/last-success" 2>/dev/null
+  fi
+  last_success=$(num "$(cat "$STATE_DIR/last-success" 2>/dev/null)")
+  installed=$(num "$(cat "$STATE_DIR/installed" 2>/dev/null)")
+
+  # The end of the certificate now on disk, from `ssh-keygen -L`:
+  # "Valid: from 2026-12-01T10:00:00 to 2026-12-02T10:00:00" (UTC here).
+  expiry=""
+  if [ -r "$CERT" ]; then
+    valid=$(TZ=UTC ssh-keygen -L -f "$CERT" 2>/dev/null \
+      | sed -n 's/^[[:space:]]*Valid: from [^ ]* to \([^ ]*\)[[:space:]]*$/\1/p' | head -1)
+    if [ -n "$valid" ]; then
+      expiry=$(num "$(TZ=UTC date -d "$valid" +%s 2>/dev/null)")
+    fi
+  fi
+
+  imds=$(curl -s -m 3 -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" 2>/dev/null)
+  instance=$(curl -s -m 3 -H "X-aws-ec2-metadata-token: $imds" http://169.254.169.254/latest/meta-data/instance-id 2>/dev/null)
+  instance=$(clean "$instance")
+  host=$(tailscale status --peers=false --json 2>/dev/null \
+    | grep -o '"DNSName": *"[^"]*"' | head -1 | sed -E 's/.*"DNSName": *"([^"]*)".*/\1/; s/\.$//')
+  host=$(clean "$host")
+  labels="env=\"$(clean "$METRICS_ENV")\",tailnet=\"$(clean "$METRICS_TAILNET")\",instance=\"${instance:-unknown}\",hostname=\"${host:-unknown}\""
+
+  body="router_hostcert_sign_success{$labels} $success"$'\n'
+  [ -n "$last_success" ] && body+="router_hostcert_last_success_timestamp_seconds{$labels} $last_success"$'\n'
+  [ -n "$expiry" ] && body+="router_hostcert_expiry_timestamp_seconds{$labels} $expiry"$'\n'
+  [ -n "$installed" ] && body+="router_hostcert_installed_timestamp_seconds{$labels} $installed"$'\n'
+
+  token=$(timeout 15 aws ssm get-parameter --name "$METRICS_TOKEN_SSM_PATH" --with-decryption \
+    --query Parameter.Value --output text --region "$METRICS_REGION" 2>/dev/null) || token=""
+  if [ -z "$token" ] || [ "$token" = "None" ]; then
+    log "not pushed: the bearer token could not be read from SSM"
+    return 0
+  fi
+
+  [ -n "$METRICS_CA_CERT" ] && ca_arg=(--cacert "$METRICS_CA_CERT")
+
+  # The token goes in through a header file descriptor, never an argument
+  # (a process list would show it).
+  code=$(timeout 20 curl -s -m 15 --connect-timeout 5 "${ca_arg[@]}" -o /dev/null -w '%{http_code}' \
+    -X POST -H @<(printf 'Authorization: Bearer %s\n' "$token") --data-binary "$body" "$METRICS_URL" 2>/dev/null) || code="${code:-000}"
+  case "$code" in
+    2??) log "pushed: signed=$success http=$code" ;;
+    *) log "push failed: http=${code:-000}" ;;
+  esac
+  return 0
+}
+
+push "$@" || true
+exit 0
+EOF
+  chmod 0755 "$ROOT/usr/local/sbin/openbao-hostcert-push.sh"
+
+  # After the sign, whatever its result: ExecStopPost runs after a failed
+  # ExecStart too, and "-" ignores its own failure. StateDirectory is the
+  # one writable path the sandboxed unit needs.
+  cat >>"$ROOT/etc/systemd/system/openbao-hostcert.service" <<'EOF'
+StateDirectory=openbao-hostcert
+StateDirectoryMode=0700
+ExecStopPost=-/usr/local/sbin/openbao-hostcert-push.sh
+EOF
 }
 
 # ── main ───────────────────────────────────────────────────────────────

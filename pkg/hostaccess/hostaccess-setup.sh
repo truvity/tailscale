@@ -314,10 +314,18 @@ set -uo pipefail
 ENV_FILE=/etc/openbao-hostcert/hostcert.env
 DROP_IN=/etc/ssh/sshd_config.d/70-hostcert.conf
 RUN=/usr/local/sbin/openbao-hostcert-run.sh
+PUSH=/usr/local/sbin/openbao-hostcert-push.sh
 ATTEMPTS=3
 TIMEOUT=45
 BACKOFF=5
 log() { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') openbao-hostcert-boot: $*"; }
+# The sign result to the metrics endpoint (hostcert.go HostCertMetrics): once,
+# after the last attempt, never inside an attempt's timeout, and bounded and
+# fail-safe like everything here. A router without the push has no such file.
+push() {
+  [ -x "$PUSH" ] || return 0
+  timeout 40 "$PUSH" "$1" || true
+}
 # No drop-in: setup_hostcert rolled back (sshd -t failed), and sshd
 # would not serve a certificate anyway.
 if [ ! -f "$DROP_IN" ] || [ ! -r "$ENV_FILE" ]; then
@@ -335,6 +343,7 @@ done <"$ENV_FILE"
 for attempt in $(seq 1 "$ATTEMPTS"); do
   if timeout "$TIMEOUT" "$RUN"; then
     log "host certificate signed at boot (attempt $attempt/$ATTEMPTS)"
+    push 0
     exit 0
   fi
   log "attempt $attempt/$ATTEMPTS failed"
@@ -343,6 +352,7 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   fi
 done
 log "host certificate NOT signed at boot; sshd serves the plain host key until openbao-hostcert.timer renews it"
+push 1
 exit 0
 EOF
   chmod 0755 "$ROOT/usr/local/sbin/openbao-hostcert-boot.sh"

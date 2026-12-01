@@ -381,6 +381,7 @@ func routerFleet(
 | `AuthorizedPrincipals` | empty (off) | login user → the certificate principals that may log in as it, written to `/etc/ssh/authorized_principals/<user>`. Requires `TrustedUserCAKeys` |
 | `OPKSSH` | `nil` (off) | optional OIDC sign-in via [opkssh](https://github.com/openpubkey/opkssh), with or without `TrustedUserCAKeys`/`AuthorizedPrincipals` — see `OPKSSHConfig` below |
 | `HostCert` | `nil` (off) | optional SSH host-certificate renewal via [truvity/openbao](https://github.com/truvity/openbao)'s `cmd/openbao-hostcert`, additive to everything above — see `HostCertConfig` below |
+| `HostCertMetrics` | `nil` (off) | with `HostCert` enabled, each sign result is pushed to a metrics endpoint, and the role may read the push's one token parameter — see `HostCertMetricsConfig` below |
 | `RouterSetupVersion` | *required* | `"X.Y.Z"` (no leading `v`) — the truvity/tailscale release the bootstrap downloads `router-setup.sh` from; normally the version this `go.mod` pins |
 | `RootVolume` | 8 GiB `gp3` | `RootVolumeConfig{SizeGiB, Type}`: the root EBS volume, on the image's own root device name, always encrypted (the account's default EBS key) and deleted with the instance. `SizeGiB` 0 is 8, otherwise at least 8 (the standard AL2023 image's own snapshot size); `Type` empty is `gp3`, otherwise `gp3` or `gp2` |
 | `Image` | kernel 6.18 | `ImageConfig{Kernel}`: the kernel line of the standard AL2023 arm64 image (see "The image lookup" below). `Kernel` empty is `DefaultImageKernel` (6.18), otherwise `<major>.<minor>`, such as `6.12`; a wildcard is refused. The family itself is not an input: never a minimal image |
@@ -424,6 +425,39 @@ convention `OPKSSHConfig` takes.
 Every field is a plain token (no whitespace or shell metacharacters — refused
 outright, never escaped), the same discipline `OPKSSHConfig`'s tokens take.
 
+### `HostCertMetricsConfig`
+
+`nil` is the default: nothing is pushed, the role keeps its three inline
+policies and the user data is what it was without this input. Setting it
+without an enabled `HostCert` is refused.
+
+| Field | Notes |
+|---|---|
+| `URL` | the full `https://` URL the samples are POSTed to (VictoriaMetrics' `/api/v1/import/prometheus` shape, which a proxy in front of it must admit); no trailing slash, no query. The library never names a host: the caller passes it. TLS is verified against `HostCert.CABundle` when set, else the OS roots |
+| `TokenSSMPath` | the SSM parameter (a SecureString under the default `aws/ssm` key) holding the bearer token, an absolute path of plain tokens. The role gets a fourth inline policy, `ssm-hostcert-metrics-token`: `ssm:GetParameter` on that one parameter |
+
+After every sign attempt (the boot one the join makes, and each run of
+`openbao-hostcert.service`, through its `ExecStopPost`) the router pushes, in
+the Prometheus text format, with the labels `env` (`Environment`), `tailnet`
+(`Tailnet`), `instance` (the EC2 instance id) and `hostname` (the router's
+tailnet DNS name):
+
+| Series | Value |
+|---|---|
+| `router_hostcert_sign_success` | `1` if that attempt signed, else `0` |
+| `router_hostcert_last_success_timestamp_seconds` | when the last attempt that signed ran; absent until one has |
+| `router_hostcert_expiry_timestamp_seconds` | the end of the certificate on disk, from `ssh-keygen -L`; absent without one |
+| `router_hostcert_installed_timestamp_seconds` | when this instance set the renewal up: the age a router that never signs is held to |
+
+The push is best-effort and cannot change the sign step's result: it runs after
+the signer, every call is bounded (token read 15 s, POST 15 s, 40 s in all), an
+unreadable token, an unreachable endpoint or a refusal is logged
+(`openbao-hostcert-push:` in the journal) and ignored. The token is read from
+SSM at every push and never written to disk; it reaches `curl` through a file
+descriptor, not an argument. A series that is only pushed every 12 hours is
+absent from an instant query a few minutes later: alert with
+`last_over_time(...[13h])`, not on the bare selector.
+
 The result, `*TailscaleInstanceResult`, carries `SecurityGroupID`,
 `InstanceProfileID`, `LaunchTemplateID` and `ASGID`.
 
@@ -436,7 +470,7 @@ before it used the library, so a stack that moves to it replaces nothing.
 | Resource | Shape |
 |---|---|
 | security group | ingress UDP 41641 (WireGuard) from anywhere, egress everything; **no TCP port** |
-| IAM role and instance profile | trusted by EC2; three inline policies and nothing else: `ssm:GetParameter(s)` on the one `SSMAuthKeyPath` parameter; `kms:Decrypt` on keys aliased `alias/aws/ssm`; `autoscaling:CompleteLifecycleAction` on its own ASG. No EC2 permission and no managed policy |
+| IAM role and instance profile | trusted by EC2; three inline policies (a fourth, `ssm:GetParameter` on one more parameter, only with `HostCertMetrics`) and nothing else: `ssm:GetParameter(s)` on the one `SSMAuthKeyPath` parameter; `kms:Decrypt` on keys aliased `alias/aws/ssm`; `autoscaling:CompleteLifecycleAction` on its own ASG. No EC2 permission and no managed policy |
 | launch template | the newest Amazon Linux 2023 arm64 image (see below), `t4g.micro`, the `RootVolume` root EBS volume (8 GiB `gp3`, encrypted, by default), a public address, IMDSv2 required with hop limit 2, the cloud-init user data; each change is a new default version |
 | auto-scaling group | the sizes above; a rolling instance refresh on every launch-template change that launches the replacement first (minimum healthy 100%, maximum healthy 200%, a 300-second warm-up), so a VPC never loses its last router; optional warm pool (`Stopped`) |
 | lifecycle hook | `<name>-launch` on launch: a router is in service only after it has joined; no signal in 900 seconds abandons it |

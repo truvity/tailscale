@@ -262,7 +262,10 @@ host key, never a lockout. The first certificate is signed at boot
 (`openbao-hostcert-boot.sh`, run by the join right after `tailscale up`),
 under the same contract: bounded to 3 attempts of 45 seconds, and a
 failure is logged and exits 0, so it never fails the join, the lifecycle
-action or routing — the timer retries. `router-setup.sh`'s own install of the
+action or routing — the timer retries. With `HostCertMetrics` set, a push of the
+sign result follows each attempt, outside the signer's own timeout and under the
+same contract: it never changes the signer's exit status (reference.md,
+`HostCertMetricsConfig`). `router-setup.sh`'s own install of the
 binary, units and sshd drop-in follows the identical fail-closed
 contract opkssh's install already does: a checksum mismatch or a
 failing `sshd -t` rolls back only the host-certificate drop-in, never

@@ -73,6 +73,10 @@ type (
 		// inputs (see NewOPKSSH and NewHostCert); nil is off.
 		OPKSSH   *OPKSSHConfig
 		HostCert *HostCertConfig
+		// HostCertMetrics, with HostCert enabled, pushes each host-certificate
+		// sign result to a metrics endpoint (see HostCertMetricsConfig); nil
+		// is off.
+		HostCertMetrics *HostCertMetricsConfig
 		// RouterSetupVersion is the release the bootstrap downloads
 		// router-setup.sh from (see TailscaleInstanceConfig).
 		RouterSetupVersion string
@@ -299,6 +303,7 @@ func (a FleetArgs) InstanceConfig(vpcID pulumi.IDOutput, subnets []pulumi.IDOutp
 		PermissionsBoundaryName: a.PermissionsBoundaryName,
 		OPKSSH:                  a.OPKSSH,
 		HostCert:                a.HostCert,
+		HostCertMetrics:         a.HostCertMetrics,
 		RouterSetupVersion:      a.RouterSetupVersion,
 		Image:                   a.Image,
 	}
@@ -334,6 +339,7 @@ func DeployFleet(ctx *pulumi.Context, logger *slog.Logger, provider *aws.Provide
 		slog.Int("desired", args.Desired),
 		slog.Bool("opkssh", args.OPKSSH != nil),
 		slog.Bool("host_cert", args.HostCert != nil),
+		slog.Bool("host_cert_metrics", args.HostCertMetrics != nil),
 	)...)
 
 	vpc, err := ec2.LookupVpc(ctx, &ec2.LookupVpcArgs{
