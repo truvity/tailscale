@@ -632,8 +632,8 @@ func fleetBox(config TailscaleInstanceConfig, awsProvider *aws.Provider, account
 			Style:       asg.RulesLegacy,
 			// UDP 41641 from 0.0.0.0/0 — Tailscale WireGuard.
 			// TODO: Add IPv6 ingress rule (::/0 UDP 41641) when IPv6 transport is needed.
-			Ingress:     ingressRules(config),
-			Egress: []asg.Rule{{Description: "All outbound", Protocol: "-1", CIDRs: []string{"0.0.0.0/0"}}},
+			Ingress: ingressRules(config),
+			Egress:  []asg.Rule{{Description: "All outbound", Protocol: "-1", CIDRs: []string{"0.0.0.0/0"}}},
 		},
 		Compat: asg.Compat{
 			Flat: true,
