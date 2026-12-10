@@ -421,3 +421,23 @@ func TestVPCRoutesRepairWaitsForTheTakeover(t *testing.T) {
 		})
 	}
 }
+
+func TestAcceptRoutesAdmitTheFleetsOwnSpaceToTheRouter(t *testing.T) {
+	plain := ingressRules(TailscaleInstanceConfig{})
+	require.Len(t, plain, 1, "a fleet without accepted routes keeps the WireGuard rule alone")
+	assert.Equal(t, "udp", plain[0].Protocol)
+
+	cfg := TailscaleInstanceConfig{
+		AcceptRoutes: []string{"192.168.38.0/23"},
+		LocalCIDRs:   []string{"10.0.0.0/16", "10.9.0.0/24"},
+	}
+	rules := ingressRules(cfg)
+	require.Len(t, rules, 2)
+	assert.Equal(t, "-1", rules[1].Protocol)
+	assert.Equal(t, []string{"10.0.0.0/16", "10.9.0.0/24"}, rules[1].CIDRs)
+	assert.False(t, rules[1].World)
+
+	name := ingressRuleName(func(s string) string { return "p-" + s })
+	assert.Equal(t, "p-tailscale-sg-ingress-wireguard", name(0, 0), "the WireGuard rule keeps its name")
+	assert.Equal(t, "p-tailscale-sg-ingress-accepted-routes", name(1, 0))
+}

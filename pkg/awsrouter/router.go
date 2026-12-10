@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -631,14 +632,7 @@ func fleetBox(config TailscaleInstanceConfig, awsProvider *aws.Provider, account
 			Style:       asg.RulesLegacy,
 			// UDP 41641 from 0.0.0.0/0 — Tailscale WireGuard.
 			// TODO: Add IPv6 ingress rule (::/0 UDP 41641) when IPv6 transport is needed.
-			Ingress: []asg.Rule{{
-				Description: "Tailscale WireGuard",
-				Protocol:    "udp",
-				FromPort:    wireGuardPort,
-				ToPort:      wireGuardPort,
-				CIDRs:       []string{"0.0.0.0/0"},
-				World:       true,
-			}},
+			Ingress:     ingressRules(config),
 			Egress: []asg.Rule{{Description: "All outbound", Protocol: "-1", CIDRs: []string{"0.0.0.0/0"}}},
 		},
 		Compat: asg.Compat{
@@ -650,13 +644,54 @@ func fleetBox(config TailscaleInstanceConfig, awsProvider *aws.Provider, account
 				LaunchTemplate:  prefixed("tailscale-lt"),
 				Group:           prefixed("tailscale-asg"),
 				Hook:            prefixed("tailscale-lifecycle-hook"),
-				Ingress:         func(int, int) string { return prefixed("tailscale-sg-ingress-wireguard") },
+				Ingress:         ingressRuleName(prefixed),
 				Egress:          func(int, int) string { return prefixed("tailscale-sg-egress-all") },
 			},
 			LaunchTemplateTagTypes: []string{"instance"},
 			AssumeRolePolicy:       assumeRolePolicy,
 		},
 	}, nil
+}
+
+// ingressRules are the router's inbound rules: Tailscale's WireGuard port
+// from anywhere, and, with accepted routes, everything from the fleet's own
+// address space (LocalCIDRs). A VPC route table sends traffic for a range on
+// the tailnet to the router's network interface, and the security group
+// judges that traffic as inbound to the router whatever its destination, so
+// without the second rule it is dropped. The router's firewall forwards only
+// from LocalCIDRs to AcceptRoutes, and the tailnet's policy decides what is
+// reached there.
+func ingressRules(config TailscaleInstanceConfig) []asg.Rule {
+	rules := []asg.Rule{{
+		Description: "Tailscale WireGuard",
+		Protocol:    "udp",
+		FromPort:    wireGuardPort,
+		ToPort:      wireGuardPort,
+		CIDRs:       []string{"0.0.0.0/0"},
+		World:       true,
+	}}
+
+	if len(config.AcceptRoutes) > 0 {
+		rules = append(rules, asg.Rule{
+			Description: "Accepted routes: the VPC to the tailnet",
+			Protocol:    "-1",
+			CIDRs:       slices.Clone(config.LocalCIDRs),
+		})
+	}
+
+	return rules
+}
+
+// ingressRuleName keeps the WireGuard rule's name, the first, as it always
+// was, and names the accepted-routes rule after it.
+func ingressRuleName(prefixed func(string) string) func(int, int) string {
+	return func(i, _ int) string {
+		if i == 0 {
+			return prefixed("tailscale-sg-ingress-wireguard")
+		}
+
+		return prefixed("tailscale-sg-ingress-accepted-routes")
+	}
 }
 
 // subnetRefreshTriggers are the group's extra instance refresh triggers: a
