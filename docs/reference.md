@@ -464,6 +464,12 @@ With it set, `DeployFleet`:
   `ec2:DescribeRouteTables` (no resource-level permissions). EC2 has no
   condition key for a route's destination, so the role can replace any
   route in those tables;
+- adds a second inbound rule to the routers' security group,
+  `tailscale-sg-ingress-accepted-routes`: every protocol from `VPCCIDR` and
+  `ExtraCIDRs`. The group judges traffic a route table sends to the router's
+  network interface as inbound, whatever its destination, so without it the
+  VPC's traffic to the ranges is dropped. The router's firewall and the
+  tailnet's policy narrow it;
 - renders `ACCEPT_ROUTES`, `ROUTE_TABLE_IDS` and `LOCAL_CIDRS` into
   `router.env`.
 
