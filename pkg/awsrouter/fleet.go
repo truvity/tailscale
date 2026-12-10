@@ -97,6 +97,21 @@ type (
 		// See ValidateSubnets for the rules.
 		Subnets []FleetSubnet
 
+		// AcceptRoutes are ranges other routers advertise on the tailnet
+		// that the VPC reaches through this fleet. Set, the routers accept
+		// the tailnet's routes, turn off their own source/destination
+		// check and masquerade what the VPC sends to these ranges to their
+		// tailnet address, so the far side needs no route back; every
+		// route table of the VPC gets a route per range to a router, which
+		// a router re-points at itself when it goes into service (see
+		// acceptroutes.go). Each must be a canonical IPv4 CIDR outside
+		// VPCCIDR and ExtraCIDRs, and no two may overlap
+		// (ValidateAcceptRoutes). A router of the fleet must already run:
+		// the routes are created pointing at it. Empty, the default: the
+		// routers accept no route, keep the check on and the role allows
+		// no EC2 action, as before.
+		AcceptRoutes []string
+
 		Network NetworkTags
 	}
 
@@ -287,6 +302,12 @@ func (a FleetArgs) ValidateSubnets() error {
 // file. People sign in through opkssh alone; trusting a CA anyway would be a
 // second root path.
 func (a FleetArgs) InstanceConfig(vpcID pulumi.IDOutput, subnets []pulumi.IDOutput) TailscaleInstanceConfig {
+	var accept, local []string
+	if len(a.AcceptRoutes) > 0 {
+		accept = append([]string(nil), a.AcceptRoutes...)
+		local = a.localCIDRs()
+	}
+
 	return TailscaleInstanceConfig{
 		Environment:             a.Environment,
 		Region:                  a.Region,
@@ -306,6 +327,8 @@ func (a FleetArgs) InstanceConfig(vpcID pulumi.IDOutput, subnets []pulumi.IDOutp
 		DisableSSH:              a.DisableSSH,
 		RouterSetupVersion:      a.RouterSetupVersion,
 		Image:                   a.Image,
+		AcceptRoutes:            accept,
+		LocalCIDRs:              local,
 	}
 }
 
@@ -324,6 +347,10 @@ func DeployFleet(ctx *pulumi.Context, logger *slog.Logger, provider *aws.Provide
 		return err
 	}
 
+	if err := args.ValidateAcceptRoutes(); err != nil {
+		return err
+	}
+
 	attrs := []any{
 		slog.String("environment", args.Environment),
 		slog.String("tailnet", args.Tailnet),
@@ -333,6 +360,10 @@ func DeployFleet(ctx *pulumi.Context, logger *slog.Logger, provider *aws.Provide
 
 	if len(args.Routes) > 0 {
 		attrs = append(attrs, slog.Any("routes", args.Routes))
+	}
+
+	if len(args.AcceptRoutes) > 0 {
+		attrs = append(attrs, slog.Any("accept_routes", args.AcceptRoutes))
 	}
 
 	logger.InfoContext(goCtx, "deploying Tailscale router", append(attrs,
@@ -378,8 +409,26 @@ func DeployFleet(ctx *pulumi.Context, logger *slog.Logger, provider *aws.Provide
 		}
 	}
 
-	if _, err := CreateTailscaleInstance(ctx, logger, provider, args.InstanceConfig(pulumi.ID(vpc.Id).ToIDOutput(), subnets)); err != nil {
+	cfg := args.InstanceConfig(pulumi.ID(vpc.Id).ToIDOutput(), subnets)
+
+	var accepted *acceptRoutesNetwork
+
+	if len(args.AcceptRoutes) > 0 {
+		if accepted, err = lookupAcceptRoutesNetwork(ctx, provider, args, tags, vpc.Id); err != nil {
+			return err
+		}
+
+		cfg.RouteTableIDs = accepted.routeTables
+	}
+
+	if _, err := CreateTailscaleInstance(ctx, logger, provider, cfg); err != nil {
 		return fmt.Errorf("create tailscale instance: %w", err)
+	}
+
+	if accepted != nil {
+		if err := createAcceptedRoutes(ctx, provider, cfg, accepted); err != nil {
+			return err
+		}
 	}
 
 	logger.InfoContext(goCtx, "Tailscale router deployed successfully", slog.String("environment", args.Environment))

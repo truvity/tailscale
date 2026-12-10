@@ -36,6 +36,10 @@ type fleetMocks struct {
 	mu2         sync.Mutex
 	filters     map[string][]resource.PropertyValue
 	routeTables map[string]string
+	// vpcRouteTables and routers answer the accepted routes' lookups: the
+	// VPC's route tables and the fleet's running instances.
+	vpcRouteTables []string
+	routers        []string
 }
 
 func (m *fleetMocks) Call(args pulumi.MockCallArgs) (resource.PropertyMap, error) {
@@ -62,6 +66,14 @@ func (m *fleetMocks) Call(args pulumi.MockCallArgs) (resource.PropertyMap, error
 		}
 
 		return resource.NewPropertyMapFromMap(map[string]interface{}{"id": rt, "routeTableId": rt}), nil
+	case "aws:ec2/getRouteTables:getRouteTables":
+		return resource.NewPropertyMapFromMap(map[string]interface{}{"id": "vpc", "ids": toAny(m.vpcRouteTables)}), nil
+	case "aws:ec2/getInstances:getInstances":
+		return resource.NewPropertyMapFromMap(map[string]interface{}{"id": "eu-west-1", "ids": toAny(m.routers)}), nil
+	case "aws:ec2/getInstance:getInstance":
+		id := args.Args["instanceId"].StringValue()
+
+		return resource.NewPropertyMapFromMap(map[string]interface{}{"id": id, "networkInterfaceId": "eni-of-" + id}), nil
 	}
 
 	return m.providerGuardMocks.Call(args)
@@ -73,10 +85,25 @@ func runFleet(t *testing.T, a FleetArgs) (*fleetMocks, error) {
 	return runFleetWith(t, a, nil)
 }
 
+func toAny(ss []string) []interface{} {
+	out := make([]interface{}, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+
+	return out
+}
+
 func runFleetWith(t *testing.T, a FleetArgs, routeTables map[string]string) (*fleetMocks, error) {
 	t.Helper()
 
-	m := &fleetMocks{providerGuardMocks: providerGuardMocks{res: map[string]resource.PropertyMap{}}, routeTables: routeTables}
+	return runFleetMocks(t, a, &fleetMocks{routeTables: routeTables})
+}
+
+func runFleetMocks(t *testing.T, a FleetArgs, m *fleetMocks) (*fleetMocks, error) {
+	t.Helper()
+
+	m.providerGuardMocks = providerGuardMocks{res: map[string]resource.PropertyMap{}}
 	err := pulumi.RunErr(func(ctx *pulumi.Context) error {
 		provider, err := aws.NewProvider(ctx, "aws", &aws.ProviderArgs{Region: pulumi.String("eu-west-1")})
 		if err != nil {

@@ -384,6 +384,9 @@ func routerFleet(
 | `RouterSetupVersion` | *required* | `"X.Y.Z"` (no leading `v`) — the truvity/tailscale release the bootstrap downloads `router-setup.sh` from; normally the version this `go.mod` pins |
 | `RootVolume` | 8 GiB `gp3` | `RootVolumeConfig{SizeGiB, Type}`: the root EBS volume, on the image's own root device name, always encrypted (the account's default EBS key) and deleted with the instance. `SizeGiB` 0 is 8, otherwise at least 8 (the standard AL2023 image's own snapshot size); `Type` empty is `gp3`, otherwise `gp3` or `gp2` |
 | `Image` | kernel 6.18 | `ImageConfig{Kernel}`: the kernel line of the standard AL2023 arm64 image (see "The image lookup" below). `Kernel` empty is `DefaultImageKernel` (6.18), otherwise `<major>.<minor>`, such as `6.12`; a wildcard is refused. The family itself is not an input: never a minimal image |
+| `AcceptRoutes` | empty (off) | tailnet ranges the VPC reaches through the router; see "Accepted routes" below. `DeployFleet` fills it, with the two fields after it, from `FleetArgs.AcceptRoutes` |
+| `RouteTableIDs` | empty | the VPC route tables whose routes to `AcceptRoutes` the routers point at themselves. Required with `AcceptRoutes`, refused without |
+| `LocalCIDRs` | empty | the fleet's own space (VPC CIDR and extras): the sources masqueraded toward `AcceptRoutes`, kept on the VPC in the main routing table |
 
 ### `OPKSSHConfig`
 
@@ -440,6 +443,56 @@ before it used the library, so a stack that moves to it replaces nothing.
 | launch template | the newest Amazon Linux 2023 arm64 image (see below), `t4g.micro`, the `RootVolume` root EBS volume (8 GiB `gp3`, encrypted, by default), a public address, IMDSv2 required with hop limit 2, the cloud-init user data; each change is a new default version |
 | auto-scaling group | the sizes above; a rolling instance refresh on every launch-template change that launches the replacement first (minimum healthy 100%, maximum healthy 200%, a 300-second warm-up), so a VPC never loses its last router; optional warm pool (`Stopped`) |
 | lifecycle hook | `<name>-launch` on launch: a router is in service only after it has joined; no signal in 900 seconds abandons it |
+
+### Accepted routes
+
+`FleetArgs.AcceptRoutes` (empty by default) lets the VPC reach ranges that
+other routers advertise on the tailnet, through this fleet. Each range is a
+canonical IPv4 CIDR outside `VPCCIDR` and `ExtraCIDRs`, and no two overlap.
+With it set, `DeployFleet`:
+
+- looks up the VPC's route tables by the network tags (`Environment`,
+  `ManagedBy`) and a running router of the fleet, by its Auto Scaling group
+  tag. A fleet with no running router is refused: deploy it without
+  `AcceptRoutes` first;
+- creates one route per route table and range, to that router's network
+  interface, and ignores later changes to the target: the routers own it;
+- adds a fourth inline policy to the role, `accept-routes`:
+  `ec2:ModifyInstanceAttribute` on instances tagged with the fleet's own
+  Auto Scaling group (the instance resource only, so no change of security
+  groups), `ec2:ReplaceRoute` on exactly the route tables it found, and
+  `ec2:DescribeRouteTables` (no resource-level permissions). EC2 has no
+  condition key for a route's destination, so the role can replace any
+  route in those tables;
+- renders `ACCEPT_ROUTES`, `ROUTE_TABLE_IDS` and `LOCAL_CIDRS` into
+  `router.env`.
+
+On the router, `router-setup.sh`:
+
+- runs `tailscale up` with `--accept-routes`, and a node is ready only once
+  its preferences accept routes (`RouteAll`);
+- adds the firewalld policy `vpc-to-tailnet`, from the `public` zone to
+  `trusted`, which accepts and masquerades what `LOCAL_CIDRS` send to
+  `ACCEPT_ROUTES` and nothing else. The far side sees the router's tailnet
+  address and needs no route back;
+- writes `tailscale-vpc-routes.sh`. Before the join completes the lifecycle
+  action, `takeover` turns the source/destination check off, keeps
+  `LOCAL_CIDRS` on the VPC in the main routing table (via the VPC's router),
+  and, when the instance's target lifecycle state is `InService`, points
+  every route to `ACCEPT_ROUTES` in `ROUTE_TABLE_IDS` at itself. A failure
+  fails the join pass, so a router that cannot own the routes never goes
+  into service and a refresh keeps the old one. A router entering the warm
+  pool takes no route. The `LOCAL_CIDRS` routes matter because tailscaled
+  looks up the main table with the default route suppressed before its own
+  table: without them, a tailnet that advertised the VPC's own range would
+  take the VPC's traffic;
+- runs `tailscale-vpc-routes.sh repair` every minute (a systemd timer) on a
+  router in service whose takeover succeeded this boot: it points at itself
+  only the routes that are blackholes, those whose router is gone.
+
+With several routers, the last one into service owns the routes; the others
+take over when it is gone. Removing `AcceptRoutes` deletes the routes and
+the policy, and the next refresh launches routers without the rest.
 
 ### The image lookup
 
@@ -502,7 +555,9 @@ optional features:
   `tailscale up --advertise-routes=… --accept-dns=false`, signs the first
   SSH host certificate when `HOST_CERT=true` (below) and completes the
   lifecycle action `CONTINUE`. It leaves the source/destination check at EC2's
-  default (on): the router masquerades what it forwards into the VPC.
+  default (on): the router masquerades what it forwards into the VPC. A
+  router with `ACCEPT_ROUTES` turns it off, and takes its routes, before it
+  completes (see "Accepted routes");
   It does the same on every boot, a warm-pool instance starting into service
   included: its ephemeral tailnet node is gone after weeks stopped, so it
   runs `tailscale up` again with the key and flags of the first boot, waits

@@ -107,6 +107,11 @@ var imageKernelPattern = regexp.MustCompile(`^[0-9]{1,3}\.[0-9]{1,3}$`)
 // wildcard of the caller's.
 var imageIDPattern = regexp.MustCompile(`^ami-([0-9a-f]{8}|[0-9a-f]{17})$`)
 
+// routeTableIDPattern is the shape TailscaleInstanceConfig.RouteTableIDs
+// accept: an EC2 route table ID, which lands in a policy ARN and the user
+// data.
+var routeTableIDPattern = regexp.MustCompile(`^rtb-([0-9a-f]{8}|[0-9a-f]{17})$`)
+
 // rootVolumeTypes are the EBS volume types RootVolumeConfig.Type
 // accepts: the general-purpose SSD types. A router needs no
 // provisioned IOPS.
@@ -212,6 +217,23 @@ type (
 		// value is the newest standard (never minimal) arm64 image on
 		// the DefaultImageKernel kernel line; ImageConfig.ID pins one.
 		Image ImageConfig
+
+		// AcceptRoutes are the tailnet ranges the VPC reaches through the
+		// router (FleetArgs.AcceptRoutes, acceptroutes.go): --accept-routes,
+		// the source/destination check off, masquerading toward them, and
+		// the routes to them in RouteTableIDs pointed at the router. Empty
+		// (the default): the user data renders exactly as it did before
+		// this input existed, and the role allows no EC2 action.
+		AcceptRoutes []string
+		// RouteTableIDs are the VPC's route tables whose routes to
+		// AcceptRoutes the routers point at themselves. Required with
+		// AcceptRoutes, refused without.
+		RouteTableIDs []string
+		// LocalCIDRs are the fleet's own address space (the VPC CIDR and
+		// the extras): the sources masqueraded toward AcceptRoutes, and the
+		// ranges the router keeps on the VPC whatever the tailnet
+		// advertises. Rendered only with AcceptRoutes.
+		LocalCIDRs []string
 	}
 
 	// ImageConfig selects the router's image within one family: Amazon's
@@ -280,6 +302,9 @@ type (
 		// empty.
 		HostCertCABundleLines []string
 		DisableSSH            bool   // SSH_OFF: sshd stopped and masked; rendered only when true
+		AcceptRoutes          string // ACCEPT_ROUTES, comma-separated; rendered only when set
+		RouteTableIDs         string // ROUTE_TABLE_IDS, comma-separated; rendered only with AcceptRoutes
+		LocalCIDRs            string // LOCAL_CIDRS, comma-separated; rendered only with AcceptRoutes
 		SetupScriptURL        string // where the bootstrap downloads router-setup.sh from
 		SetupScriptSHA256     string // pinned digest; a mismatch is refused, fail closed
 	}
@@ -439,6 +464,10 @@ func CreateTailscaleInstance(
 		return nil, err
 	}
 
+	if err := config.validateAcceptRoutes(); err != nil {
+		return nil, err
+	}
+
 	logger.InfoContext(ctx, "creating Tailscale subnet router instance",
 		slog.String("environment", config.Environment),
 		slog.String("region", config.Region),
@@ -559,7 +588,8 @@ func fleetBox(config TailscaleInstanceConfig, awsProvider *aws.Provider, account
 			// The source/destination check stays on, EC2's default: the router
 			// masquerades what it forwards into the VPC (firewalld, set up by
 			// router-setup.sh), so the VPC sees the router's own address, and
-			// the role may not change the check.
+			// the role may not change the check. With AcceptRoutes the router
+			// turns it off itself, at join (acceptroutes.go).
 			PublicIP: &publicIP,
 		},
 		Group: asg.GroupArgs{
@@ -667,7 +697,8 @@ func (c TailscaleInstanceConfig) sizes() fleetSizes {
 // role has carried it since before the library.
 const assumeRolePolicy = `{"Statement":[{"Action":"sts:AssumeRole","Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"}}],"Version":"2012-10-17"}`
 
-// rolePolicies are the role's three inline policies, in their order. The
+// rolePolicies are the role's three inline policies, in their order, and a
+// fourth with AcceptRoutes. The
 // first is the library's main policy; the documents are the same bytes the
 // role has always carried.
 func rolePolicies(config TailscaleInstanceConfig, accountID string) ([]asg.InlinePolicy, error) {
@@ -730,17 +761,29 @@ func rolePolicies(config TailscaleInstanceConfig, accountID string) ([]asg.Inlin
 		return asg.InlinePolicy{Name: name, Policy: func(asg.PolicyContext) (string, error) { return policy, nil }}
 	}
 
+	policies := []asg.InlinePolicy{
+		fixed("ssm-auth-key", ssmPolicy),
+		fixed("kms-decrypt-ssm", kmsPolicy),
+		fixed("asg-lifecycle-hook", asgPolicy),
+	}
+
+	accept, err := acceptRoutesPolicy(config, accountID)
+	if err != nil {
+		return nil, err
+	}
+
+	if accept != nil {
+		policies = append(policies, *accept)
+	}
+
 	// No AmazonSSMManagedInstanceCore: it grants ssm:GetParameter(s) on
 	// every parameter in the account (which, with kms-decrypt-ssm above,
 	// reads every default-key SecureString) and routers run no Session
 	// Manager shell. Break-glass is replacing the instance; diagnosis is
 	// the serial console output (docs/safety.md, "Routers: access,
-	// diagnosis and break-glass").
-	return []asg.InlinePolicy{
-		fixed("ssm-auth-key", ssmPolicy),
-		fixed("kms-decrypt-ssm", kmsPolicy),
-		fixed("asg-lifecycle-hook", asgPolicy),
-	}, nil
+	// diagnosis and break-glass"). A fourth, accept-routes, comes only with
+	// AcceptRoutes (acceptroutes.go).
+	return policies, nil
 }
 
 func buildTailscaleUserData(config TailscaleInstanceConfig) string {
@@ -764,6 +807,9 @@ func buildTailscaleUserData(config TailscaleInstanceConfig) string {
 		HostCertPrincipalPatterns: config.hostCertPrincipalPatterns(),
 		HostCertCABundleLines:     config.hostCertCABundleLines(),
 		DisableSSH:                config.DisableSSH,
+		AcceptRoutes:              strings.Join(config.AcceptRoutes, ","),
+		RouteTableIDs:             strings.Join(config.RouteTableIDs, ","),
+		LocalCIDRs:                strings.Join(config.LocalCIDRs, ","),
 		SetupScriptURL:            RouterSetupURL(config.RouterSetupVersion),
 		SetupScriptSHA256:         RouterSetupSHA256(),
 	}); err != nil {

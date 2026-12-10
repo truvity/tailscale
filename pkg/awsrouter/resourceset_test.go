@@ -353,8 +353,9 @@ func TestMaxLeavesRoomForARefresh(t *testing.T) {
 	}
 }
 
-// No fleet's role may allow an EC2 action: the source/destination check
-// stays at EC2's default, and the join does not touch it.
+// No fleet without AcceptRoutes may allow an EC2 action: the
+// source/destination check stays at EC2's default, and the join does not
+// touch it (acceptroutes_test.go covers a fleet with them).
 func TestRoleAllowsNoEC2Action(t *testing.T) {
 	for name, c := range resourceSetCases(t) {
 		t.Run(name, func(t *testing.T) {
@@ -364,6 +365,10 @@ func TestRoleAllowsNoEC2Action(t *testing.T) {
 		})
 	}
 
-	assert.NotContains(t, routerSetupScript, "modify-instance-attribute")
-	assert.NotContains(t, routerSetupScript, "source-dest")
+	// The script turns the check off only in the accepted routes' own
+	// script, which a router without ACCEPT_ROUTES never writes.
+	root, _ := routerSetupHarness(t, baseEnv, nil, noopSystemFuncs)
+	mustNotExist(t, filepath.Join(root, "usr/local/sbin/tailscale-vpc-routes.sh"))
+	assert.NotContains(t, mustRead(t, filepath.Join(root, "usr/local/sbin/tailscale-join.sh")), "source-dest")
+	assert.NotContains(t, mustRead(t, filepath.Join(root, "calls.log")), "vpc-to-tailnet")
 }

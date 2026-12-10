@@ -763,6 +763,11 @@ type joinRun struct {
 	// skips: the pass is expected to leave without joining, so it writes
 	// no marker.
 	skips bool
+	// env is router.env; empty is baseEnv.
+	env string
+	// routes is the stub tailscale-vpc-routes.sh's body; empty: no such
+	// script on disk, a router without ACCEPT_ROUTES.
+	routes string
 }
 
 // joinAuthKey is the fake auth key the aws stub returns. It must never reach
@@ -793,7 +798,7 @@ func runJoin(t *testing.T, r joinRun) (output, calls string, ok bool) {
 		}
 	}
 
-	root, _ := routerSetupHarness(t, baseEnv, nil, noopSystemFuncs)
+	root, _ := routerSetupHarness(t, cmp.Or(r.env, baseEnv), nil, noopSystemFuncs)
 	tmp := t.TempDir()
 	bin := filepath.Join(tmp, "bin")
 	require.NoError(t, os.MkdirAll(bin, 0o755))
@@ -821,6 +826,12 @@ func runJoin(t *testing.T, r joinRun) (output, calls string, ok bool) {
 			[]byte("#!/bin/bash\necho \"sign\" >> "+shellQuote(log)+"\n"+r.signBody+"\n"), 0o755))
 	}
 
+	routes := filepath.Join(tmp, "tailscale-vpc-routes.sh")
+	if r.routes != "" {
+		require.NoError(t, os.WriteFile(routes,
+			[]byte("#!/bin/bash\necho \"routes $*\" >> "+shellQuote(log)+"\n"+r.routes+"\n"), 0o755))
+	}
+
 	markerPath := filepath.Join(tmp, "marker")
 	if r.marker {
 		require.NoError(t, os.WriteFile(markerPath, nil, 0o644))
@@ -832,6 +843,7 @@ func runJoin(t *testing.T, r joinRun) (output, calls string, ok bool) {
 		{"MARKER=/var/lib/tailscale-join.done", "MARKER=" + shellQuote(markerPath)},
 		{"/var/log/tailscale-join.log", filepath.Join(tmp, "join.log")},
 		{"/usr/local/sbin/openbao-hostcert-boot.sh", signer},
+		{"/usr/local/sbin/tailscale-vpc-routes.sh", routes},
 	} {
 		require.Contains(t, join, rep[0])
 		join = strings.ReplaceAll(join, rep[0], rep[1])

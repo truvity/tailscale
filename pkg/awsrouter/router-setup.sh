@@ -22,7 +22,8 @@
 # (docs/safety.md, "The bootstrap split").
 #
 # Per-router values (region, routes, the SSM auth-key path, ASG/hook
-# names) and feature flags (SSH_USER_CA, OPKSSH, HOST_CERT) come from
+# names, the accepted routes) and feature flags (SSH_USER_CA, OPKSSH,
+# HOST_CERT, SSH_OFF) come from
 # $ROUTER_SETUP_ROOT/etc/tailscale-router/router.env, written by
 # cloud-init — never from arguments or from Go templating in this file.
 # A few small, literal, per-router files sit alongside it (the CA public
@@ -286,10 +287,17 @@ EOF
 
 write_join_script() {
   mkdir -p "$ROOT/usr/local/sbin"
+  # With ACCEPT_ROUTES the router also accepts the tailnet's routes, and a
+  # node is ready only once its preferences say so (RouteAll).
+  local up_flags="--advertise-routes=$ADVERTISE_ROUTES --accept-dns=false" route_all=0
+  if accept_routes_enabled; then
+    up_flags="$up_flags --accept-routes"
+    route_all=1
+  fi
   # $REGION/$ASG_NAME/$LIFECYCLE_HOOK_NAME/$SSM_AUTH_KEY_PATH/
-  # $ADVERTISE_ROUTES are substituted NOW, from router.env; every other
-  # $-prefixed name here is backslash-escaped so it reaches the written
-  # file literally and is evaluated at JOIN time instead.
+  # $ADVERTISE_ROUTES (and the two locals above) are substituted NOW, from
+  # router.env; every other $-prefixed name here is backslash-escaped so it
+  # reaches the written file literally and is evaluated at JOIN time instead.
   cat >"$ROOT/usr/local/sbin/tailscale-join.sh" <<EOF
 #!/bin/bash
 # Runs on EVERY boot (cloud-final drop-in + bootcmd + runcmd all arm it).
@@ -372,8 +380,9 @@ complete_hook() {
 }
 
 # node_ready: tailscaled reports this node Running and online, and its
-# preferences advertise every route in ADVERTISE_ROUTES. Prints nothing
-# of the status or the preferences (the preferences hold the node key).
+# preferences advertise every route in ADVERTISE_ROUTES (and, on a router
+# with ACCEPT_ROUTES, accept the tailnet's routes). Prints nothing of the
+# status or the preferences (the preferences hold the node key).
 node_ready() {
   tailscale status --json 2>/dev/null | python3 -c '
 import json, sys
@@ -382,10 +391,23 @@ sys.exit(0 if st.get("BackendState") == "Running" and (st.get("Self") or {}).get
 ' || return 1
   tailscale debug prefs 2>/dev/null | python3 -c '
 import ipaddress, json, sys
+prefs = json.load(sys.stdin)
 want = {ipaddress.ip_network(r, strict=False) for r in sys.argv[1].split(",")}
-have = {ipaddress.ip_network(r, strict=False) for r in (json.load(sys.stdin).get("AdvertiseRoutes") or [])}
-sys.exit(0 if want <= have else 1)
-' "$ADVERTISE_ROUTES"
+have = {ipaddress.ip_network(r, strict=False) for r in (prefs.get("AdvertiseRoutes") or [])}
+route_all = sys.argv[2] != "1" or prefs.get("RouteAll") is True
+sys.exit(0 if want <= have and route_all else 1)
+' "$ADVERTISE_ROUTES" "$route_all"
+}
+
+# take_routes: on a router with ACCEPT_ROUTES, its source/destination check
+# off, its own VPC kept off the tailnet and, when it is going into service,
+# the VPC's routes to the accepted ranges pointed at it
+# (tailscale-vpc-routes.sh). Before the lifecycle action completes, so the
+# router a refresh launches owns the routes before the old one ends. A
+# router without ACCEPT_ROUTES has no such script.
+take_routes() {
+  [ -x /usr/local/sbin/tailscale-vpc-routes.sh ] || return 0
+  /usr/local/sbin/tailscale-vpc-routes.sh takeover
 }
 
 # join_tailnet is one attempt at being a working router: tailscaled
@@ -405,7 +427,7 @@ join_tailnet() {
   [ -n "\$AUTH_KEY" ] || return 1
   # The key is on this command line and in tailscale's own messages only;
   # the output is scrubbed of it before it reaches the log and the console.
-  out=\$(tailscale up --authkey "\$AUTH_KEY" --advertise-routes=$ADVERTISE_ROUTES --accept-dns=false 2>&1)
+  out=\$(tailscale up --authkey "\$AUTH_KEY" $up_flags 2>&1)
   rc=\$?
   [ -z "\$out" ] || echo "\${out//"\$AUTH_KEY"/[redacted]}"
   AUTH_KEY=""
@@ -429,7 +451,7 @@ DEADLINE=\$((SECONDS + BUDGET))
 attempt=0
 while [ "\$SECONDS" -lt "\$DEADLINE" ]; do
   attempt=\$((attempt + 1))
-  if join_tailnet; then
+  if join_tailnet && take_routes; then
     sign_host_cert
     complete_hook CONTINUE
     touch "\$MARKER"
@@ -444,6 +466,167 @@ echo "tailscale join failed after \$attempt attempts; hook abandoned"
 exit 1
 EOF
   chmod 0755 "$ROOT/usr/local/sbin/tailscale-join.sh"
+}
+
+# ── Accepted routes (acceptroutes.go) — the VPC reaches tailnet ranges ─
+#
+# ACCEPT_ROUTES lists ranges other routers advertise on the tailnet that
+# the VPC reaches through this router. The join runs `tailscale up
+# --accept-routes` (write_join_script); this sets up the rest:
+#   - a firewalld policy from the public zone (the VPC side) to the trusted
+#     one (tailscale0) that accepts and masquerades what LOCAL_CIDRS send to
+#     ACCEPT_ROUTES, and nothing else, so the far side sees the router's
+#     tailnet address and needs no route back;
+#   - tailscale-vpc-routes.sh, which the join runs before it completes the
+#     lifecycle action (takeover) and a timer runs every minute (repair):
+#     the source/destination check off, LOCAL_CIDRS kept on the VPC in the
+#     main routing table (tailscaled's routes for them, if the tailnet ever
+#     advertised them, would otherwise win: its rule looks up the main table
+#     with the default route suppressed), and the routes to ACCEPT_ROUTES in
+#     ROUTE_TABLE_IDS pointed at this router: always at takeover, when the
+#     router is going into service, and at repair only where a route is a
+#     blackhole (its router is gone).
+# Default (unset or empty): none of this runs.
+
+accept_routes_enabled() {
+  [ -n "${ACCEPT_ROUTES:-}" ]
+}
+
+ACCEPT_POLICY=vpc-to-tailnet
+
+setup_accept_routes() {
+  local src dst
+  fw --permanent --info-policy="$ACCEPT_POLICY" >/dev/null 2>&1 || fw --permanent --new-policy="$ACCEPT_POLICY"
+  fw --permanent --policy="$ACCEPT_POLICY" --add-ingress-zone=public
+  fw --permanent --policy="$ACCEPT_POLICY" --add-egress-zone=trusted
+  for src in ${LOCAL_CIDRS//,/ }; do
+    for dst in ${ACCEPT_ROUTES//,/ }; do
+      fw --permanent --policy="$ACCEPT_POLICY" --add-rich-rule="rule family=ipv4 source address=$src destination address=$dst accept"
+      fw --permanent --policy="$ACCEPT_POLICY" --add-rich-rule="rule family=ipv4 source address=$src destination address=$dst masquerade"
+    done
+  done
+
+  mkdir -p "$ROOT/usr/local/sbin"
+  # $REGION/$ACCEPT_ROUTES/$ROUTE_TABLE_IDS/$LOCAL_CIDRS/$PRIMARY_INTERFACE
+  # are substituted NOW; every other $ is escaped and evaluated at run time.
+  cat >"$ROOT/usr/local/sbin/tailscale-vpc-routes.sh" <<EOF
+#!/bin/bash
+# tailscale-vpc-routes.sh takeover|repair: see router-setup.sh, "Accepted
+# routes". Logs to the journal and the serial console; prints no credential
+# (the instance metadata token stays in a variable).
+set -uo pipefail
+MODE="\${1:-repair}"
+READY=/run/tailscale-vpc-routes.ready
+log() { echo "\$(date -u '+%Y-%m-%dT%H:%M:%SZ') tailscale-vpc-routes \$MODE: \$*"; }
+
+TOKEN=\$(curl -sfX PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300") || TOKEN=""
+imds() { curl -sf -H "X-aws-ec2-metadata-token: \$TOKEN" "http://169.254.169.254/latest/meta-data/\$1"; }
+INSTANCE_ID=\$(imds instance-id) || INSTANCE_ID=""
+MAC=\$(imds mac) || MAC=""
+ENI=\$(imds "network/interfaces/macs/\$MAC/interface-id") || ENI=""
+# InService for a router going into service; Warmed:* for one entering the
+# warm pool, which must not take the routes it is about to stop with.
+STATE=\$(imds autoscaling/target-lifecycle-state) || STATE=unknown
+if [ -z "\$INSTANCE_ID" ] || [ -z "\$ENI" ]; then
+  log "no instance or network interface from the instance metadata"
+  exit 1
+fi
+
+# keep_local: LOCAL_CIDRS through the VPC's own router, in the main table.
+keep_local() {
+  local gw cidr
+  gw=\$(ip -4 route show default dev $PRIMARY_INTERFACE | awk '{print \$3; exit}')
+  [ -n "\$gw" ] || return 1
+  for cidr in ${LOCAL_CIDRS//,/ }; do
+    ip route replace "\$cidr" via "\$gw" dev $PRIMARY_INTERFACE || return 1
+  done
+}
+
+point_here() {
+  aws ec2 replace-route --route-table-id "\$1" --destination-cidr-block "\$2" \\
+    --network-interface-id "\$ENI" --region $REGION >/dev/null
+}
+
+case "\$MODE" in
+takeover)
+  rm -f "\$READY"
+  if ! aws ec2 modify-instance-attribute --instance-id "\$INSTANCE_ID" --no-source-dest-check --region $REGION; then
+    log "could not turn the source/destination check off"
+    exit 1
+  fi
+  if ! keep_local; then
+    log "could not keep $LOCAL_CIDRS on the VPC"
+    exit 1
+  fi
+  if [ "\$STATE" != InService ]; then
+    log "target state \$STATE: the routes stay with the routers in service"
+    exit 0
+  fi
+  for rt in ${ROUTE_TABLE_IDS//,/ }; do
+    for cidr in ${ACCEPT_ROUTES//,/ }; do
+      if ! point_here "\$rt" "\$cidr"; then
+        log "could not point \$cidr in \$rt at \$ENI"
+        exit 1
+      fi
+    done
+  done
+  touch "\$READY"
+  log "routes to $ACCEPT_ROUTES point at \$ENI"
+  ;;
+repair)
+  # Only a router whose takeover succeeded this boot, and is in service.
+  [ -f "\$READY" ] && [ "\$STATE" = InService ] || exit 0
+  keep_local || log "could not keep $LOCAL_CIDRS on the VPC"
+  aws ec2 describe-route-tables --route-table-ids ${ROUTE_TABLE_IDS//,/ } --region $REGION --output json |
+    python3 -c '
+import json, sys
+want = set(sys.argv[1].split(","))
+for t in json.load(sys.stdin).get("RouteTables") or []:
+    for r in t.get("Routes") or []:
+        if r.get("DestinationCidrBlock") in want and r.get("State") == "blackhole":
+            print(t["RouteTableId"], r["DestinationCidrBlock"])
+' "$ACCEPT_ROUTES" |
+    while read -r rt cidr; do
+      if point_here "\$rt" "\$cidr"; then
+        log "\$cidr in \$rt was a blackhole; now points at \$ENI"
+      else
+        log "could not point \$cidr in \$rt at \$ENI"
+      fi
+    done
+  ;;
+*)
+  log "unknown mode"
+  exit 2
+  ;;
+esac
+EOF
+  chmod 0755 "$ROOT/usr/local/sbin/tailscale-vpc-routes.sh"
+
+  mkdir -p "$ROOT/etc/systemd/system"
+  cat >"$ROOT/etc/systemd/system/tailscale-vpc-routes.service" <<'EOF'
+[Unit]
+Description=Repair the VPC routes to the accepted tailnet ranges
+After=network-online.target tailscale-join.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tailscale-vpc-routes.sh repair
+StandardOutput=journal+console
+EOF
+
+  cat >"$ROOT/etc/systemd/system/tailscale-vpc-routes.timer" <<'EOF'
+[Unit]
+Description=Repair the VPC routes to the accepted tailnet ranges, every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+Unit=tailscale-vpc-routes.service
+
+[Install]
+WantedBy=timers.target
+EOF
 }
 
 # ── SSH login lockdown — whenever ANY login path is configured ─────────
@@ -845,7 +1028,13 @@ main() {
   if ssh_login_enabled || ssh_off_enabled; then
     fw --permanent --zone=public --remove-service=ssh
   fi
+  if accept_routes_enabled; then
+    setup_accept_routes
+  fi
   fw --reload
+  if accept_routes_enabled; then
+    svc_enable_now tailscale-vpc-routes.timer
+  fi
 
   if ssh_login_enabled; then
     sshd_check
