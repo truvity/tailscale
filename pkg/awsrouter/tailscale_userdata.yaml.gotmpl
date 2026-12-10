@@ -98,6 +98,11 @@ write_files:
 {{- if .DisableSSH }}
       SSH_OFF="true"
 {{- end }}
+{{- if .AcceptRoutes }}
+      ACCEPT_ROUTES="{{ .AcceptRoutes }}"
+      ROUTE_TABLE_IDS="{{ .RouteTableIDs }}"
+      LOCAL_CIDRS="{{ .LocalCIDRs }}"
+{{- end }}
 {{- if .HostCert }}
       HOST_CERT_ARTIFACT_VERSION="{{ .HostCert.ArtifactVersion }}"
       HOST_CERT_ARTIFACT_SHA256="{{ .HostCertSHA256 }}"
