@@ -182,22 +182,30 @@ func TestRouterSetupAcceptRoutes(t *testing.T) {
 	calls := mustRead(t, filepath.Join(root, "calls.log"))
 
 	policy := "fw --permanent --policy=vpc-to-tailnet "
+	nat := "fw --permanent --policy=vpc-to-tailnet-nat "
 	want := []string{
 		"fw --permanent --info-policy=vpc-to-tailnet",
 		policy + "--add-ingress-zone=public",
 		policy + "--add-egress-zone=trusted",
+		"fw --permanent --info-policy=vpc-to-tailnet-nat",
+		nat + "--add-ingress-zone=ANY",
+		nat + "--add-egress-zone=trusted",
 	}
 
 	for _, src := range []string{"10.0.0.0/16", "10.9.0.0/24"} {
 		for _, dst := range []string{"192.168.38.0/23", "172.31.0.0/16"} {
 			rule := "rule family=ipv4 source address=" + src + " destination address=" + dst
-			want = append(want, policy+"--add-rich-rule="+rule+" accept", policy+"--add-rich-rule="+rule+" masquerade")
+			want = append(want, policy+"--add-rich-rule="+rule+" accept", nat+"--add-rich-rule="+rule+" masquerade")
 		}
 	}
 
 	want = append(want, "fw --reload", "svc_enable_now tailscale-vpc-routes.timer")
 	assertOrder(t, calls, want...)
 	assert.Equal(t, 8, strings.Count(calls, "--add-rich-rule="), "a rule pair per source and range, nothing more")
+	// firewalld refuses masquerade in a policy whose ingress zone has
+	// interfaces, and the public zone holds the primary interface.
+	assert.NotContains(t, calls, policy+"--add-rich-rule=rule family=ipv4 source address=10.0.0.0/16 destination address=192.168.38.0/23 masquerade")
+	assert.NotContains(t, calls, nat+"--add-ingress-zone=public")
 
 	timer := mustRead(t, filepath.Join(root, "etc/systemd/system/tailscale-vpc-routes.timer"))
 	assert.Contains(t, timer, "OnUnitActiveSec=1min")
@@ -227,10 +235,43 @@ fw() { echo "fw $*" >> "$ROOT/calls.log"; case "$*" in *--info-policy=*) return 
 	assertOrder(t, mustRead(t, filepath.Join(root, "calls.log")),
 		"fw --permanent --info-policy=vpc-to-tailnet",
 		"fw --permanent --new-policy=vpc-to-tailnet",
-		"fw --permanent --policy=vpc-to-tailnet --add-ingress-zone=public")
+		"fw --permanent --policy=vpc-to-tailnet --add-ingress-zone=public",
+		"fw --permanent --info-policy=vpc-to-tailnet-nat",
+		"fw --permanent --new-policy=vpc-to-tailnet-nat",
+		"fw --permanent --policy=vpc-to-tailnet-nat --add-ingress-zone=ANY")
 
 	root, _ = routerSetupHarness(t, acceptEnv, nil, noopSystemFuncs)
 	assert.NotContains(t, mustRead(t, filepath.Join(root, "calls.log")), "--new-policy")
+}
+
+// A rule firewalld refuses stops the setup and removes the join script, so
+// the router never completes its lifecycle action and is abandoned, instead
+// of going into service forwarding the VPC's traffic unmasqueraded.
+func TestRouterSetupAcceptRoutesStopsWhenFirewalldRefuses(t *testing.T) {
+	root := t.TempDir()
+	scriptPath := filepath.Join(t.TempDir(), "router-setup.sh")
+	require.NoError(t, os.WriteFile(scriptPath, []byte(routerSetupScript), 0o755))
+
+	confDir := filepath.Join(root, "etc", "tailscale-router")
+	require.NoError(t, os.MkdirAll(confDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(confDir, "router.env"), []byte(acceptEnv), 0o600))
+
+	harness := "set -uo pipefail\n" +
+		"ROUTER_SETUP_SOURCE_ONLY=1\n" +
+		"source " + shellQuote(scriptPath) + "\n" +
+		noopSystemFuncs + `
+fw() { echo "fw $*" >> "$ROOT/calls.log"; case "$*" in *" masquerade"*) return 1 ;; esac; }
+` + "\nmain\n"
+
+	cmd := exec.Command("bash", "-c", harness)
+	cmd.Env = append(os.Environ(), "ROUTER_SETUP_ROOT="+root)
+
+	out, err := cmd.CombinedOutput()
+	require.Error(t, err, "the setup must fail:\n%s", string(out))
+	assert.Contains(t, string(out), "firewalld refused a rule")
+	assert.NotContains(t, string(out), "router-setup: done")
+	mustNotExist(t, filepath.Join(root, "usr/local/sbin/tailscale-join.sh"))
+	assert.NotContains(t, mustRead(t, filepath.Join(root, "calls.log")), "fw --reload")
 }
 
 func TestRouterSetupWithoutAcceptRoutesWritesNoneOfIt(t *testing.T) {

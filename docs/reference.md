@@ -478,9 +478,15 @@ On the router, `router-setup.sh`:
 - runs `tailscale up` with `--accept-routes`, and a node is ready only once
   its preferences accept routes (`RouteAll`);
 - adds the firewalld policy `vpc-to-tailnet`, from the `public` zone to
-  `trusted`, which accepts and masquerades what `LOCAL_CIDRS` send to
-  `ACCEPT_ROUTES` and nothing else. The far side sees the router's tailnet
-  address and needs no route back;
+  `trusted`, which accepts what `LOCAL_CIDRS` send to `ACCEPT_ROUTES` and
+  nothing else, and the policy `vpc-to-tailnet-nat`, from `ANY` to
+  `trusted`, which masquerades the same traffic. The far side sees the
+  router's tailnet address and needs no route back; without the masquerade
+  it would drop the traffic, as a peer's allowed IPs are its tailnet address
+  only. The masquerade has a policy of its own because firewalld refuses
+  masquerade in a policy whose ingress zone has interfaces. If firewalld
+  refuses any of these rules, the setup stops and removes the join script,
+  so the router never completes its lifecycle action and is abandoned;
 - writes `tailscale-vpc-routes.sh`. Before the join completes the lifecycle
   action, `takeover` turns the source/destination check off, keeps
   `LOCAL_CIDRS` on the VPC in the main routing table (via the VPC's router),
