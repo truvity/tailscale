@@ -8,6 +8,7 @@ together at every version.
 ## v1.35.1
 
 - **`pkg/awsrouter`: a router with `AcceptRoutes` masquerades again (fix).** In v1.35.0 firewalld refused the masquerade rules (`'masquerade' cannot be used because ingress zone 'public' has assigned interfaces`), and `router-setup.sh` went on and reported done. The router forwarded the VPC's traffic into the tailnet with its original source, which the far router drops, as its peer's allowed IPs are the router's tailnet address only. The masquerade rules now live in a second policy, `vpc-to-tailnet-nat`, from `ANY` to `trusted`, with the same source and range match; `vpc-to-tailnet` keeps the accept rules. A rule firewalld refuses now stops the setup and removes the join script, so the router is abandoned at its launch hook and a refresh keeps the router it was replacing. Only `router-setup.sh` changes: a consumer that sets `AcceptRoutes` bumps `RouterSetupVersion` to this release; user data and resources are otherwise unchanged.
+- Dependency updates: `golang.org/x/net` v0.64.0, past GO-2026-7051, with the `golang.org/x` modules it pulls (`crypto` v0.60.0, `sys`, `term`, `text`, `sync`, `tools`).
 
 ## v1.35.0
 
