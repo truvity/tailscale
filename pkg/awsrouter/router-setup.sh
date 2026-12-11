@@ -474,9 +474,18 @@ EOF
 # the VPC reaches through this router. The join runs `tailscale up
 # --accept-routes` (write_join_script); this sets up the rest:
 #   - a firewalld policy from the public zone (the VPC side) to the trusted
-#     one (tailscale0) that accepts and masquerades what LOCAL_CIDRS send to
-#     ACCEPT_ROUTES, and nothing else, so the far side sees the router's
-#     tailnet address and needs no route back;
+#     one (tailscale0) that accepts what LOCAL_CIDRS send to ACCEPT_ROUTES,
+#     and nothing else;
+#   - a second policy, from any zone to the trusted one, that masquerades
+#     the same traffic, so the far side sees the router's tailnet address
+#     and needs no route back. It is a policy of its own because firewalld
+#     refuses masquerade in a policy whose ingress zone has interfaces (the
+#     public zone holds the primary interface). Without the masquerade the
+#     far router drops the traffic: its peer's allowed IPs are the router's
+#     tailnet address only. So a refused rule here stops the setup and
+#     removes the join script: the router never completes its lifecycle
+#     action, the group abandons it, and the router it was replacing keeps
+#     serving;
 #   - tailscale-vpc-routes.sh, which the join runs before it completes the
 #     lifecycle action (takeover) and a timer runs every minute (repair):
 #     the source/destination check off, LOCAL_CIDRS kept on the VPC in the
@@ -493,18 +502,33 @@ accept_routes_enabled() {
 }
 
 ACCEPT_POLICY=vpc-to-tailnet
+MASQUERADE_POLICY=vpc-to-tailnet-nat
 
-setup_accept_routes() {
-  local src dst
-  fw --permanent --info-policy="$ACCEPT_POLICY" >/dev/null 2>&1 || fw --permanent --new-policy="$ACCEPT_POLICY"
-  fw --permanent --policy="$ACCEPT_POLICY" --add-ingress-zone=public
-  fw --permanent --policy="$ACCEPT_POLICY" --add-egress-zone=trusted
+# accept_routes_firewall: the two policies. Returns non-zero when firewalld
+# refused any of it.
+accept_routes_firewall() {
+  local src dst failed=0
+  fw --permanent --info-policy="$ACCEPT_POLICY" >/dev/null 2>&1 || fw --permanent --new-policy="$ACCEPT_POLICY" || failed=1
+  fw --permanent --policy="$ACCEPT_POLICY" --add-ingress-zone=public || failed=1
+  fw --permanent --policy="$ACCEPT_POLICY" --add-egress-zone=trusted || failed=1
+  fw --permanent --info-policy="$MASQUERADE_POLICY" >/dev/null 2>&1 || fw --permanent --new-policy="$MASQUERADE_POLICY" || failed=1
+  fw --permanent --policy="$MASQUERADE_POLICY" --add-ingress-zone=ANY || failed=1
+  fw --permanent --policy="$MASQUERADE_POLICY" --add-egress-zone=trusted || failed=1
   for src in ${LOCAL_CIDRS//,/ }; do
     for dst in ${ACCEPT_ROUTES//,/ }; do
-      fw --permanent --policy="$ACCEPT_POLICY" --add-rich-rule="rule family=ipv4 source address=$src destination address=$dst accept"
-      fw --permanent --policy="$ACCEPT_POLICY" --add-rich-rule="rule family=ipv4 source address=$src destination address=$dst masquerade"
+      fw --permanent --policy="$ACCEPT_POLICY" --add-rich-rule="rule family=ipv4 source address=$src destination address=$dst accept" || failed=1
+      fw --permanent --policy="$MASQUERADE_POLICY" --add-rich-rule="rule family=ipv4 source address=$src destination address=$dst masquerade" || failed=1
     done
   done
+  return "$failed"
+}
+
+setup_accept_routes() {
+  if ! accept_routes_firewall; then
+    log "accepted routes: firewalld refused a rule; this router will not join"
+    rm -f "$ROOT/usr/local/sbin/tailscale-join.sh"
+    exit 1
+  fi
 
   mkdir -p "$ROOT/usr/local/sbin"
   # $REGION/$ACCEPT_ROUTES/$ROUTE_TABLE_IDS/$LOCAL_CIDRS/$PRIMARY_INTERFACE
