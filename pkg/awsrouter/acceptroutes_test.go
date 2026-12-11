@@ -459,13 +459,14 @@ func TestVPCRoutesTakeoverWithoutTheClampTakesNoRoute(t *testing.T) {
 // otherwise.
 func TestVPCRoutesRepairPutsTheClampBack(t *testing.T) {
 	gone := `[ "$1" = list ] && exit 1; cat >> "$(dirname "$0")/../calls"`
+	noTables := `[ "$2" = describe-route-tables ] && echo '{"RouteTables":[]}'; exit 0`
 
-	out, calls, ok, _ := runVPCRoutes(t, vpcRoutesRun{mode: "repair", state: "InService", ready: true, nft: gone})
+	out, calls, ok, _ := runVPCRoutes(t, vpcRoutesRun{mode: "repair", state: "InService", ready: true, nft: gone, aws: noTables})
 	require.True(t, ok, out)
 	assert.Contains(t, out, "the MSS clamp was gone; put back")
 	assert.Contains(t, calls, "table inet tailscale-vpc-mss {")
 
-	out, calls, ok, _ = runVPCRoutes(t, vpcRoutesRun{mode: "repair", state: "InService", ready: true})
+	out, calls, ok, _ = runVPCRoutes(t, vpcRoutesRun{mode: "repair", state: "InService", ready: true, aws: noTables})
 	require.True(t, ok, out)
 	assert.Contains(t, calls, "nft list table inet tailscale-vpc-mss")
 	assert.NotContains(t, calls, "nft -f -")
