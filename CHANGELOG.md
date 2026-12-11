@@ -5,6 +5,10 @@ heading here is a patch cut automatically for dependency bumps alone; its
 GitHub Release lists them. The chart and the Go module are released
 together at every version.
 
+## v1.35.2
+
+- **`pkg/awsrouter`: TCP through accepted routes no longer hangs after the handshake (fix).** The VPC's MTU is 9001, so a node behind the router offers an MSS of about 8961. The far side then sent segments larger than `tailscale0`'s MTU; the far router answered with "fragmentation needed", which the server ignored, and the connection hung once the server had more than a small packet to send (a TLS server's certificate never arrived). `tailscale-vpc-routes.sh` now clamps the MSS of SYNs to and from `ACCEPT_ROUTES`, both ways, to `tailscale0`'s MTU less 40, in an nftables table of its own, `tailscale-vpc-mss`, which a firewalld reload leaves alone. The takeover sets it before the router takes a route and fails, so the router is abandoned, when it cannot; the repair puts it back when the table is gone. Only `router-setup.sh` changes: a consumer that sets `AcceptRoutes` bumps `RouterSetupVersion` to this release.
+
 ## v1.35.1
 
 - **`pkg/awsrouter`: a router with `AcceptRoutes` masquerades again (fix).** In v1.35.0 firewalld refused the masquerade rules (`'masquerade' cannot be used because ingress zone 'public' has assigned interfaces`), and `router-setup.sh` went on and reported done. The router forwarded the VPC's traffic into the tailnet with its original source, which the far router drops, as its peer's allowed IPs are the router's tailnet address only. The masquerade rules now live in a second policy, `vpc-to-tailnet-nat`, from `ANY` to `trusted`, with the same source and range match; `vpc-to-tailnet` keeps the accept rules. A rule firewalld refuses now stops the setup and removes the join script, so the router is abandoned at its launch hook and a refresh keeps the router it was replacing. Only `router-setup.sh` changes: a consumer that sets `AcceptRoutes` bumps `RouterSetupVersion` to this release; user data and resources are otherwise unchanged.

@@ -322,6 +322,11 @@ type vpcRoutesRun struct {
 	ready bool
 	// aws is the stub aws's body; empty exits 0 for everything.
 	aws string
+	// nft is the stub nft's body; empty: the clamp table exists and a
+	// script on stdin is appended to the calls log.
+	nft string
+	// noMTU: tailscale0 has no MTU to read.
+	noMTU bool
 }
 
 func runVPCRoutes(t *testing.T, r vpcRoutesRun) (output, calls string, ok bool, readyAfter bool) {
@@ -359,6 +364,18 @@ esac`)
 
 	stub("aws", aws)
 
+	nft := r.nft
+	if nft == "" {
+		nft = `[ "$1" = list ] && exit 0; cat >> ` + shellQuote(log)
+	}
+
+	stub("nft", nft)
+
+	mtu := filepath.Join(tmp, "mtu")
+	if !r.noMTU {
+		require.NoError(t, os.WriteFile(mtu, []byte("1280\n"), 0o644))
+	}
+
 	ready := filepath.Join(tmp, "ready")
 	if r.ready {
 		require.NoError(t, os.WriteFile(ready, nil, 0o644))
@@ -367,6 +384,8 @@ esac`)
 	body := mustRead(t, filepath.Join(root, "usr/local/sbin/tailscale-vpc-routes.sh"))
 	require.Contains(t, body, "READY=/run/tailscale-vpc-routes.ready")
 	body = strings.ReplaceAll(body, "READY=/run/tailscale-vpc-routes.ready", "READY="+shellQuote(ready))
+	require.Contains(t, body, "MTU_FILE=/sys/class/net/tailscale0/mtu")
+	body = strings.ReplaceAll(body, "MTU_FILE=/sys/class/net/tailscale0/mtu", "MTU_FILE="+shellQuote(mtu))
 
 	script := filepath.Join(tmp, "tailscale-vpc-routes.sh")
 	require.NoError(t, os.WriteFile(script, []byte(body), 0o755))
@@ -395,12 +414,61 @@ func TestVPCRoutesTakeoverPointsEveryRouteHere(t *testing.T) {
 		"aws ec2 modify-instance-attribute --instance-id i-self --no-source-dest-check --region eu-west-1",
 		"ip route replace 10.0.0.0/16 via 10.0.0.1 dev ens5",
 		"ip route replace 10.9.0.0/24 via 10.0.0.1 dev ens5",
+		"nft -f -",
 		replaceRoute(rtbA, "192.168.38.0/23"),
 		replaceRoute(rtbA, "172.31.0.0/16"),
 		replaceRoute(rtbB, "192.168.38.0/23"),
 		replaceRoute(rtbB, "172.31.0.0/16"),
 	)
 	assert.NotContains(t, out, "token", "the metadata token is never printed")
+}
+
+// The takeover clamps the MSS of TCP to and from the accepted ranges, both
+// ways, to tailscale0's MTU less 40, in one transaction that replaces the
+// table whole.
+func TestVPCRoutesTakeoverClampsTheMSS(t *testing.T) {
+	out, calls, ok, _ := runVPCRoutes(t, vpcRoutesRun{mode: "takeover", state: "InService"})
+	require.True(t, ok, out)
+	assertOrder(t, calls,
+		"table inet tailscale-vpc-mss\ndelete table inet tailscale-vpc-mss\ntable inet tailscale-vpc-mss {",
+		"type filter hook forward priority mangle; policy accept;",
+		`oifname "tailscale0" ip daddr { 192.168.38.0/23,172.31.0.0/16 } tcp flags syn / syn,rst `+
+			`tcp option maxseg size > 1240 tcp option maxseg size set 1240`,
+		`iifname "tailscale0" ip saddr { 192.168.38.0/23,172.31.0.0/16 } tcp flags syn / syn,rst `+
+			`tcp option maxseg size > 1240 tcp option maxseg size set 1240`,
+	)
+}
+
+// A router that cannot clamp takes no route: its connections would hang.
+func TestVPCRoutesTakeoverWithoutTheClampTakesNoRoute(t *testing.T) {
+	for name, r := range map[string]vpcRoutesRun{
+		"nft refuses":    {mode: "takeover", state: "InService", nft: "exit 1"},
+		"no MTU to read": {mode: "takeover", state: "InService", noMTU: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, calls, ok, ready := runVPCRoutes(t, r)
+			require.False(t, ok, out)
+			assert.False(t, ready)
+			assert.Contains(t, out, "could not clamp the MSS")
+			assert.NotContains(t, calls, "replace-route")
+		})
+	}
+}
+
+// The repair puts the clamp back when its table is gone, and leaves it be
+// otherwise.
+func TestVPCRoutesRepairPutsTheClampBack(t *testing.T) {
+	gone := `[ "$1" = list ] && exit 1; cat >> "$(dirname "$0")/../calls"`
+
+	out, calls, ok, _ := runVPCRoutes(t, vpcRoutesRun{mode: "repair", state: "InService", ready: true, nft: gone})
+	require.True(t, ok, out)
+	assert.Contains(t, out, "the MSS clamp was gone; put back")
+	assert.Contains(t, calls, "table inet tailscale-vpc-mss {")
+
+	out, calls, ok, _ = runVPCRoutes(t, vpcRoutesRun{mode: "repair", state: "InService", ready: true})
+	require.True(t, ok, out)
+	assert.Contains(t, calls, "nft list table inet tailscale-vpc-mss")
+	assert.NotContains(t, calls, "nft -f -")
 }
 
 // A router entering the warm pool turns its check off but leaves the routes
