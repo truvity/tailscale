@@ -495,13 +495,16 @@ EOF
 #     ROUTE_TABLE_IDS pointed at this router: always at takeover, when the
 #     router is going into service, and at repair only where a route is a
 #     blackhole (its router is gone). The takeover also clamps the MSS of
-#     TCP to and from ACCEPT_ROUTES to tailscale0's MTU, and the repair puts
-#     the clamp back if it is gone: the VPC's MTU is 9001, so a node offers
-#     a jumbo MSS, the far side sends segments tailscale0 cannot carry, and
-#     its "fragmentation needed" goes to a server that may ignore it, so the
-#     connection hangs after the handshake (a TLS server's certificate never
-#     arrives). The clamp is an nftables table of its own, tailscale-vpc-mss,
-#     which a firewalld reload leaves alone.
+#     every TCP connection forwarded through tailscale0, both ways, to
+#     tailscale0's MTU less 40, and the repair puts the clamp back if it is
+#     gone. A host behind a router is not on the tailnet: it offers an MSS
+#     for its own link (1460 or more), the other end sends segments larger
+#     than tailscale0's 1280, the router drops them, and its "fragmentation
+#     needed" may never be acted on, so the connection hangs after the
+#     handshake (a TLS server's certificate never arrives). tailscaled
+#     itself clamps only in its container image. The clamp is an nftables
+#     table of its own, tailscale-vpc-mss, which a firewalld reload leaves
+#     alone.
 # Default (unset or empty): none of this runs.
 
 accept_routes_enabled() {
@@ -574,9 +577,9 @@ keep_local() {
   done
 }
 
-# clamp_mss: SYNs to and from ACCEPT_ROUTES carry an MSS that fits
-# tailscale0, in both directions, so neither end sends a segment the tailnet
-# drops. One nft transaction: the table is replaced whole.
+# clamp_mss: every SYN forwarded out of or into tailscale0 carries an MSS
+# that fits it, so neither end sends a segment the tailnet drops. One nft
+# transaction: the table is replaced whole.
 clamp_mss() {
   local mtu mss
   mtu=\$(cat "\$MTU_FILE" 2>/dev/null) || return 1
@@ -588,8 +591,8 @@ delete table inet tailscale-vpc-mss
 table inet tailscale-vpc-mss {
   chain forward {
     type filter hook forward priority mangle; policy accept;
-    oifname "tailscale0" ip daddr { $ACCEPT_ROUTES } tcp flags syn / syn,rst tcp option maxseg size > \$mss tcp option maxseg size set \$mss
-    iifname "tailscale0" ip saddr { $ACCEPT_ROUTES } tcp flags syn / syn,rst tcp option maxseg size > \$mss tcp option maxseg size set \$mss
+    oifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size > \$mss tcp option maxseg size set \$mss
+    iifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size > \$mss tcp option maxseg size set \$mss
   }
 }
 NFT
@@ -612,7 +615,7 @@ takeover)
     exit 1
   fi
   if ! clamp_mss; then
-    log "could not clamp the MSS to and from $ACCEPT_ROUTES"
+    log "could not clamp the MSS on tailscale0"
     exit 1
   fi
   if [ "\$STATE" != InService ]; then
@@ -635,7 +638,7 @@ repair)
   [ -f "\$READY" ] && [ "\$STATE" = InService ] || exit 0
   keep_local || log "could not keep $LOCAL_CIDRS on the VPC"
   nft list table inet tailscale-vpc-mss >/dev/null 2>&1 || {
-    if clamp_mss; then log "the MSS clamp was gone; put back"; else log "could not clamp the MSS to and from $ACCEPT_ROUTES"; fi
+    if clamp_mss; then log "the MSS clamp was gone; put back"; else log "could not clamp the MSS on tailscale0"; fi
   }
   aws ec2 describe-route-tables --route-table-ids ${ROUTE_TABLE_IDS//,/ } --region $REGION --output json |
     python3 -c '

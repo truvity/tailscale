@@ -423,18 +423,18 @@ func TestVPCRoutesTakeoverPointsEveryRouteHere(t *testing.T) {
 	assert.NotContains(t, out, "token", "the metadata token is never printed")
 }
 
-// The takeover clamps the MSS of TCP to and from the accepted ranges, both
-// ways, to tailscale0's MTU less 40, in one transaction that replaces the
-// table whole.
+// The takeover clamps the MSS of every TCP connection forwarded through
+// tailscale0, both ways, to its MTU less 40, in one transaction that
+// replaces the table whole.
 func TestVPCRoutesTakeoverClampsTheMSS(t *testing.T) {
 	out, calls, ok, _ := runVPCRoutes(t, vpcRoutesRun{mode: "takeover", state: "InService"})
 	require.True(t, ok, out)
 	assertOrder(t, calls,
 		"table inet tailscale-vpc-mss\ndelete table inet tailscale-vpc-mss\ntable inet tailscale-vpc-mss {",
 		"type filter hook forward priority mangle; policy accept;",
-		`oifname "tailscale0" ip daddr { 192.168.38.0/23,172.31.0.0/16 } tcp flags syn / syn,rst `+
+		`oifname "tailscale0" tcp flags syn / syn,rst `+
 			`tcp option maxseg size > 1240 tcp option maxseg size set 1240`,
-		`iifname "tailscale0" ip saddr { 192.168.38.0/23,172.31.0.0/16 } tcp flags syn / syn,rst `+
+		`iifname "tailscale0" tcp flags syn / syn,rst `+
 			`tcp option maxseg size > 1240 tcp option maxseg size set 1240`,
 	)
 }
