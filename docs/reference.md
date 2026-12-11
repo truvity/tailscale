@@ -487,6 +487,13 @@ On the router, `router-setup.sh`:
   masquerade in a policy whose ingress zone has interfaces. If firewalld
   refuses any of these rules, the setup stops and removes the join script,
   so the router never completes its lifecycle action and is abandoned;
+- clamps the MSS of TCP to and from `ACCEPT_ROUTES`, both ways, to
+  `tailscale0`'s MTU less 40, in an nftables table of its own
+  (`tailscale-vpc-mss`). The VPC's MTU is 9001, so a node offers a jumbo
+  MSS; without the clamp the far side sends segments the tailnet cannot
+  carry, its "fragmentation needed" may be ignored, and a connection hangs
+  after the handshake. The takeover sets the clamp before it takes a route
+  and fails without it; the repair puts it back when it is gone;
 - writes `tailscale-vpc-routes.sh`. Before the join completes the lifecycle
   action, `takeover` turns the source/destination check off, keeps
   `LOCAL_CIDRS` on the VPC in the main routing table (via the VPC's router),

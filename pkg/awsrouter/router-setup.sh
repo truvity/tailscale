@@ -494,7 +494,14 @@ EOF
 #     with the default route suppressed), and the routes to ACCEPT_ROUTES in
 #     ROUTE_TABLE_IDS pointed at this router: always at takeover, when the
 #     router is going into service, and at repair only where a route is a
-#     blackhole (its router is gone).
+#     blackhole (its router is gone). The takeover also clamps the MSS of
+#     TCP to and from ACCEPT_ROUTES to tailscale0's MTU, and the repair puts
+#     the clamp back if it is gone: the VPC's MTU is 9001, so a node offers
+#     a jumbo MSS, the far side sends segments tailscale0 cannot carry, and
+#     its "fragmentation needed" goes to a server that may ignore it, so the
+#     connection hangs after the handshake (a TLS server's certificate never
+#     arrives). The clamp is an nftables table of its own, tailscale-vpc-mss,
+#     which a firewalld reload leaves alone.
 # Default (unset or empty): none of this runs.
 
 accept_routes_enabled() {
@@ -541,6 +548,7 @@ setup_accept_routes() {
 set -uo pipefail
 MODE="\${1:-repair}"
 READY=/run/tailscale-vpc-routes.ready
+MTU_FILE=/sys/class/net/tailscale0/mtu
 log() { echo "\$(date -u '+%Y-%m-%dT%H:%M:%SZ') tailscale-vpc-routes \$MODE: \$*"; }
 
 TOKEN=\$(curl -sfX PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300") || TOKEN=""
@@ -566,6 +574,27 @@ keep_local() {
   done
 }
 
+# clamp_mss: SYNs to and from ACCEPT_ROUTES carry an MSS that fits
+# tailscale0, in both directions, so neither end sends a segment the tailnet
+# drops. One nft transaction: the table is replaced whole.
+clamp_mss() {
+  local mtu mss
+  mtu=\$(cat "\$MTU_FILE" 2>/dev/null) || return 1
+  [ -n "\$mtu" ] && [ "\$mtu" -gt 40 ] 2>/dev/null || return 1
+  mss=\$((mtu - 40))
+  nft -f - <<NFT
+table inet tailscale-vpc-mss
+delete table inet tailscale-vpc-mss
+table inet tailscale-vpc-mss {
+  chain forward {
+    type filter hook forward priority mangle; policy accept;
+    oifname "tailscale0" ip daddr { $ACCEPT_ROUTES } tcp flags syn / syn,rst tcp option maxseg size > \$mss tcp option maxseg size set \$mss
+    iifname "tailscale0" ip saddr { $ACCEPT_ROUTES } tcp flags syn / syn,rst tcp option maxseg size > \$mss tcp option maxseg size set \$mss
+  }
+}
+NFT
+}
+
 point_here() {
   aws ec2 replace-route --route-table-id "\$1" --destination-cidr-block "\$2" \\
     --network-interface-id "\$ENI" --region $REGION >/dev/null
@@ -580,6 +609,10 @@ takeover)
   fi
   if ! keep_local; then
     log "could not keep $LOCAL_CIDRS on the VPC"
+    exit 1
+  fi
+  if ! clamp_mss; then
+    log "could not clamp the MSS to and from $ACCEPT_ROUTES"
     exit 1
   fi
   if [ "\$STATE" != InService ]; then
@@ -601,6 +634,9 @@ repair)
   # Only a router whose takeover succeeded this boot, and is in service.
   [ -f "\$READY" ] && [ "\$STATE" = InService ] || exit 0
   keep_local || log "could not keep $LOCAL_CIDRS on the VPC"
+  nft list table inet tailscale-vpc-mss >/dev/null 2>&1 || {
+    if clamp_mss; then log "the MSS clamp was gone; put back"; else log "could not clamp the MSS to and from $ACCEPT_ROUTES"; fi
+  }
   aws ec2 describe-route-tables --route-table-ids ${ROUTE_TABLE_IDS//,/ } --region $REGION --output json |
     python3 -c '
 import json, sys
