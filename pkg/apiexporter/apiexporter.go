@@ -1,7 +1,8 @@
 // Package apiexporter exposes a tailnet's device state, as the Tailscale API
 // reports it, as Prometheus metrics: whether each device is online, how many
-// routes it advertises and how many of them are enabled, and when the control
-// plane last saw it.
+// routes it advertises and how many of them are enabled, when the control
+// plane last saw it, whether it is authorized on the tailnet (or waits for an
+// admin's approval), and when its node key expires.
 //
 // It reads one endpoint, the device list with all fields, so the OAuth client
 // it runs as needs two read scopes and nothing else: devices:core:read and
@@ -56,6 +57,10 @@ var (
 		"The number of the device's advertised routes that are enabled (approved).", deviceLabels, nil)
 	lastSeenDesc = prometheus.NewDesc("tailscale_devices_last_seen_timestamp",
 		"When the control plane last saw the device, in seconds since the epoch; the scrape time while it is connected.", deviceLabels, nil)
+	authorizedDesc = prometheus.NewDesc("tailscale_devices_authorized",
+		"1 when the device is authorized on the tailnet, 0 when it waits for an admin's approval.", deviceLabels, nil)
+	keyExpiryDesc = prometheus.NewDesc("tailscale_devices_key_expiry_timestamp",
+		"When the device's node key expires, in seconds since the epoch; absent when expiry is disabled or unknown.", deviceLabels, nil)
 	upDesc = prometheus.NewDesc("tailscale_api_exporter_up",
 		"1 when this scrape's call to the Tailscale API succeeded, else 0.", nil, nil)
 	durationDesc = prometheus.NewDesc("tailscale_api_exporter_scrape_duration_seconds",
@@ -82,7 +87,7 @@ func NewCollector(list Lister, log *slog.Logger, timeout time.Duration) *Collect
 
 // Describe implements prometheus.Collector.
 func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{onlineDesc, advertisedDesc, enabledDesc, lastSeenDesc, upDesc, durationDesc, devicesDesc} {
+	for _, d := range []*prometheus.Desc{onlineDesc, advertisedDesc, enabledDesc, lastSeenDesc, authorizedDesc, keyExpiryDesc, upDesc, durationDesc, devicesDesc} {
 		ch <- d
 	}
 }
@@ -129,6 +134,10 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 		if known {
 			ch <- prometheus.MustNewConstMetric(lastSeenDesc, prometheus.GaugeValue, float64(lastSeen.Unix()), labels...)
 		}
+		ch <- prometheus.MustNewConstMetric(authorizedDesc, prometheus.GaugeValue, boolValue(d.Authorized), labels...)
+		if expiry, ok := keyExpiryAt(d); ok {
+			ch <- prometheus.MustNewConstMetric(keyExpiryDesc, prometheus.GaugeValue, float64(expiry.Unix()), labels...)
+		}
 	}
 	ch <- prometheus.MustNewConstMetric(devicesDesc, prometheus.GaugeValue, float64(reported))
 }
@@ -143,6 +152,15 @@ func lastSeenAt(d *tsclient.Device, now time.Time) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return d.LastSeen.Time, true
+}
+
+// keyExpiryAt is when d's node key expires. It is not known while key expiry
+// is disabled for d, and the API leaves expires empty when it has no date.
+func keyExpiryAt(d *tsclient.Device) (time.Time, bool) {
+	if d.KeyExpiryDisabled || d.Expires.IsZero() {
+		return time.Time{}, false
+	}
+	return d.Expires.Time, true
 }
 
 func online(d *tsclient.Device, lastSeen time.Time, known bool, now time.Time) bool {
