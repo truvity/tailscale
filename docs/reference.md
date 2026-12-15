@@ -43,6 +43,45 @@ always carries `--accept-dns=false`.
 The pod runs as UID/GID 65532, non-root, with the `RuntimeDefault` seccomp
 profile, every capability dropped and no privilege escalation.
 
+## cmd/api-exporter
+
+An image, `ghcr.io/truvity/tailscale/api-exporter`, that serves one
+tailnet's device state from the Tailscale API as Prometheus metrics. Each
+scrape of `/metrics` is one call to the device list with all fields; nothing
+is cached. Run one replica per tailnet and scrape it every minute or more.
+
+The OAuth client it runs as needs two read scopes, `devices:core:read` and
+`devices:routes:read`, and the exporter asks for exactly those. A client
+with fewer is refused at its first scrape, which reports
+`tailscale_api_exporter_up 0`; the process keeps running. An OAuth client
+that creates this one (with the Pulumi provider's `OauthClient`) must itself
+hold the `oauth_keys` write scope and both read scopes.
+
+| Input | Default | Notes |
+|---|---|---|
+| `TAILSCALE_OAUTH_CLIENT_ID` | required | the client's ID |
+| `TAILSCALE_OAUTH_CLIENT_SECRET` | required | its secret |
+| `TAILSCALE_TAILNET` | `-` | the tailnet; `-` is the client's own |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`; logs are JSON on stderr |
+| `--listen-address` | `:9250` | `/metrics` |
+| `--probe-address` | `:9251` | `/health/live` and `/health/ready`, neither of which calls the API |
+| `--api-timeout` | `30s` | bound on one scrape's API call |
+
+| Metric | Labels | Value |
+|---|---|---|
+| `tailscale_devices_online` | `id`, `name`, `hostname` | 1 when the device is connected to the control plane or was seen within 5 minutes, else 0 |
+| `tailscale_devices_routes_advertised` | same | the subnet routes it advertises |
+| `tailscale_devices_routes_enabled` | same | the advertised routes that are enabled (approved); never more than advertised |
+| `tailscale_devices_last_seen_timestamp` | same | when the control plane last saw it (the scrape time while connected); absent for a device never seen |
+| `tailscale_api_exporter_up` | | 1 when the scrape's API call succeeded; on 0 no device series is reported |
+| `tailscale_api_exporter_devices` | | the devices reported |
+| `tailscale_api_exporter_scrape_duration_seconds` | | the API call's duration |
+
+`id` is the device's node ID (its legacy numeric ID when the API gives no node
+ID). A router is a device with `tailscale_devices_routes_advertised > 0`.
+Alert on the absence of `tailscale_devices_online` for a tailnet: it is what
+tells you the other device alerts cannot fire.
+
 ## pkg/acl
 
 `acl.Build(acl.Policy) (string, error)` renders the whole tailnet policy

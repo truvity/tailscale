@@ -1,7 +1,9 @@
 # Tag-triggered release — the shared implementation (truvity/ci-workflows).
-# goreleaser makes the GitHub Release (no binaries here, see
-# .goreleaser.yaml); every chart listed below is packaged at the tag's
-# version and pushed to oci://ghcr.io/truvity/charts/<chart>.
+# goreleaser makes the GitHub Release and builds the API exporter's image
+# with ko (see .goreleaser.yaml) under ko-docker-repo; every chart listed
+# below is packaged at the tag's version and pushed to
+# oci://ghcr.io/truvity/charts/<chart>. The sign job signs and attests the
+# images the release reports, as truvity/k8s does.
 #
 # The caller grants the permissions because a reusable workflow can
 # narrow them but never widen them.
@@ -29,4 +31,16 @@ jobs:
       packages: write
     uses: truvity/ci-workflows/.github/workflows/release-public.yaml@92b77363d8fb3a422562287a71107c122dc9637a # v5.12.0
     with:
+      ko-docker-repo: ghcr.io/truvity/tailscale
       charts: '["tailscaled"]'
+
+  sign:
+    needs: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: truvity/ci-workflows/.github/workflows/sign-images.yaml@92b77363d8fb3a422562287a71107c122dc9637a # v5.12.0
+    with:
+      images: ${{ needs.release.outputs.images }}
