@@ -2,14 +2,43 @@
 # which runs goreleaser and then pushes every chart under charts/ to
 # ghcr.io/truvity/charts at the tag's version.
 #
-# No binaries: this repository ships Helm charts (and a Go library, which
-# needs no build step) — goreleaser's job here is the GitHub Release with
-# the changelog, nothing else. `skip: true` is its documented shape for
-# library projects.
+# One image, the API exporter (cmd/api-exporter), built with ko on
+# distroless and pushed to ghcr.io/truvity/tailscale/api-exporter (ko names
+# it after the command's directory; the release workflow's ko-docker-repo is
+# the prefix), as truvity/k8s builds its identity-check. The charts and the
+# Go library need no build step.
 version: 2
 
 builds:
-  - skip: true
+  - id: api-exporter
+    main: ./cmd/api-exporter
+    binary: api-exporter
+    env: [CGO_ENABLED=0]
+    goos: [linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+kos:
+  - id: api-exporter
+    build: api-exporter
+    tags:
+      - "{{ .Version }}"
+      - "{{ if not .IsSnapshot }}latest{{ end }}"
+    platforms: [linux/amd64, linux/arm64]
+    bare: true
+    preserve_import_paths: false
+    base_import_paths: true
+    base_image: gcr.io/distroless/static:nonroot
+    sbom: none
+    labels:
+      org.opencontainers.image.title: api-exporter
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.source: https://github.com/truvity/tailscale
+
+checksum:
+  name_template: checksums.txt
 
 changelog:
   sort: asc

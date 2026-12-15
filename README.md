@@ -11,9 +11,11 @@ DNS as code.
 | `pkg/tailnet` | Pulumi Go: the policy resource (sole owner), router auth keys (ephemeral, tagged, rotated by name), split DNS, S3 flow logs, a pinned service-IP helper | shipped |
 | `pkg/awsrouter` | Pulumi Go: an EC2 auto-scaling subnet router fleet (security group, least-privilege role, launch template, ASG with optional warm pool), optional SSH user-certificate login and optional OIDC sign-in via opkssh; the one cloud-specific package | shipped |
 | `pkg/hostaccess` | opkssh OIDC sign-in and OpenBAO-signed SSH host certificates for an EC2 host that is not a router: the same pinned artifacts and install steps as `pkg/awsrouter`, a principal read from instance metadata, files and a command a consumer's user data applies | shipped |
+| `cmd/api-exporter` | The tailnet's device state from the Tailscale API as Prometheus metrics: online, routes advertised and enabled, last seen; an OAuth client with two read scopes | shipped |
 
-Charts publish to `oci://ghcr.io/truvity/charts/<chart>` on every tag; the
-Go module is `github.com/truvity/tailscale`.
+Charts publish to `oci://ghcr.io/truvity/charts/<chart>` on every tag, and the
+API exporter's image to `ghcr.io/truvity/tailscale/api-exporter`; the Go module
+is `github.com/truvity/tailscale`.
 
 ## Who it is for
 

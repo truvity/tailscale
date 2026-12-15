@@ -43,7 +43,7 @@ golden:
 leak-canary:
     hack/leak-canary.sh
 
-# Compile check (library — nothing to run).
+# Compile check: the Go library and cmd/api-exporter.
 build:
     go build ./...
 
