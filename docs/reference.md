@@ -73,6 +73,8 @@ hold the `oauth_keys` write scope and both read scopes.
 | `tailscale_devices_routes_advertised` | same | the subnet routes it advertises |
 | `tailscale_devices_routes_enabled` | same | the advertised routes that are enabled (approved); never more than advertised |
 | `tailscale_devices_last_seen_timestamp` | same | when the control plane last saw it (the scrape time while connected); absent for a device never seen |
+| `tailscale_devices_authorized` | same | 1 when the device is authorized on the tailnet, 0 when it waits for an admin's approval |
+| `tailscale_devices_key_expiry_timestamp` | same | when the device's node key expires, in seconds since the epoch; absent while key expiry is disabled for the device or the API gives no expiry |
 | `tailscale_api_exporter_up` | | 1 when the scrape's API call succeeded; on 0 no device series is reported |
 | `tailscale_api_exporter_devices` | | the devices reported |
 | `tailscale_api_exporter_scrape_duration_seconds` | | the API call's duration |

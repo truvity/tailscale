@@ -5,6 +5,10 @@ heading here is a patch cut automatically for dependency bumps alone; its
 GitHub Release lists them. The chart and the Go module are released
 together at every version.
 
+## v1.37.0
+
+- **`cmd/api-exporter`: each device's authorization and key expiry (additive).** Two series per device, with the same labels (`id`, `name`, `hostname`): `tailscale_devices_authorized` (1 when the device is authorized on the tailnet, 0 when it waits for an admin's approval) and `tailscale_devices_key_expiry_timestamp` (when its node key expires, in seconds since the epoch). The key expiry series is absent for a device whose key expiry is disabled and for one the API gives no expiry date; it is never 0. They let an alert fire on a router's key expiring, expired, or waiting for approval. The OAuth scopes are unchanged: `devices:core:read` and `devices:routes:read`. See `docs/reference.md`, "cmd/api-exporter".
+
 ## v1.36.0
 
 - **`cmd/api-exporter`, an image that exports a tailnet's device state from the Tailscale API (new).** Each scrape lists the tailnet's devices with all fields and reports, per device (`id`, `name`, `hostname`): `tailscale_devices_online` (connected to the control plane, or seen within 5 minutes), `tailscale_devices_routes_advertised`, `tailscale_devices_routes_enabled` (advertised routes that are approved) and `tailscale_devices_last_seen_timestamp`; and `tailscale_api_exporter_up`, which is 0 and comes with no device series when the API call fails. The OAuth client needs `devices:core:read` and `devices:routes:read` and nothing else, and the exporter asks for no other scope. Credentials come from `TAILSCALE_OAUTH_CLIENT_ID` and `TAILSCALE_OAUTH_CLIENT_SECRET`; metrics on `:9250/metrics`, probes on `:9251`. The image is `ghcr.io/truvity/tailscale/api-exporter`, linux/amd64 and linux/arm64, distroless, signed. See `docs/reference.md`, "cmd/api-exporter".
