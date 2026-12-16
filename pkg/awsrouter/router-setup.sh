@@ -468,6 +468,80 @@ EOF
   chmod 0755 "$ROOT/usr/local/sbin/tailscale-join.sh"
 }
 
+# ── Leaving the tailnet when the router leaves service ───────────────
+#
+# A router's key is ephemeral, but Tailscale removes an ephemeral node
+# only some time after it goes offline. Until then the
+# node stays in the device list, offline, still advertising its routes,
+# and an alert on offline routers cannot tell it from a router that
+# died. Two kinds of router leave service on purpose, and both power the
+# instance off: one stopped into the warm pool after its launch pass,
+# and one a refresh or a scale-in terminates. tailscale-leave.service
+# logs such a router out as it stops, and a logged-out ephemeral node is
+# removed from the tailnet at once. Its next start into service joins
+# again, as every boot does (tailscale-join.sh).
+#
+# Only a power-off leaves. A reboot (the nightly update's, or an admin's)
+# keeps the node, so its address and name stay the same; a crash or a
+# lost instance runs nothing, so the router stays listed offline and
+# still pages. The unit is ordered after tailscaled and the network, so
+# at shutdown it stops before either: the logout reaches the control
+# plane. It never holds the shutdown up for long, and never fails it.
+write_leave_script() {
+  mkdir -p "$ROOT/usr/local/sbin"
+  cat >"$ROOT/usr/local/sbin/tailscale-leave.sh" <<'EOF'
+#!/bin/bash
+# tailscale-leave.sh: run as tailscale-leave.service stops. Logs this
+# router out of the tailnet when the system is powering off, not when it
+# reboots. See router-setup.sh, "Leaving the tailnet".
+set -uo pipefail
+log() { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') tailscale-leave: $*"; }
+# The shutdown jobs systemd has queued: poweroff.target or halt.target
+# for a stop or a termination, reboot.target or kexec.target for a
+# reboot. Nothing queued is a stop of this unit alone (an admin's, a
+# daemon-reload's): the router is still in service.
+jobs=$(systemctl list-jobs --no-legend 2>/dev/null | awk '{print $2}')
+if printf '%s\n' "$jobs" | grep -qxE 'reboot\.target|kexec\.target'; then
+  log "rebooting: staying on the tailnet"
+  exit 0
+fi
+if ! printf '%s\n' "$jobs" | grep -qxE 'poweroff\.target|halt\.target'; then
+  log "not powering off: staying on the tailnet"
+  exit 0
+fi
+if ! command -v tailscale >/dev/null 2>&1; then
+  log "no tailscale installed: nothing to leave"
+  exit 0
+fi
+if timeout 30 tailscale logout; then
+  log "powering off: logged out, the node is removed from the tailnet"
+else
+  log "powering off: the logout failed; the node stays listed until Tailscale removes it"
+fi
+exit 0
+EOF
+  chmod 0755 "$ROOT/usr/local/sbin/tailscale-leave.sh"
+
+  mkdir -p "$ROOT/etc/systemd/system"
+  cat >"$ROOT/etc/systemd/system/tailscale-leave.service" <<'EOF'
+[Unit]
+Description=Leave the tailnet when the router powers off (warm pool or termination)
+Wants=network-online.target
+After=network-online.target network.target tailscaled.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/tailscale-leave.sh
+TimeoutStopSec=60
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
 # ── Accepted routes (acceptroutes.go) — the VPC reaches tailnet ranges ─
 #
 # ACCEPT_ROUTES lists ranges other routers advertise on the tailnet that
@@ -1055,6 +1129,7 @@ main() {
 
   write_static_files
   write_join_script
+  write_leave_script
 
   if ssh_off_enabled; then
     setup_ssh_off
@@ -1076,6 +1151,8 @@ main() {
   sysctl_apply
 
   svc_enable_now auditd
+
+  svc_enable_now tailscale-leave.service
 
   mkdir -p "$ROOT/var/log/journal"
   svc_restart systemd-journald

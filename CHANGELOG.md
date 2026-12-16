@@ -5,6 +5,10 @@ heading here is a patch cut automatically for dependency bumps alone; its
 GitHub Release lists them. The chart and the Go module are released
 together at every version.
 
+## v1.37.1
+
+- **`pkg/awsrouter`: a router that powers off leaves the tailnet (fix).** A router stopped into the warm pool after its launch pass, or terminated by a refresh or a scale-in, stayed in the tailnet's device list, offline and still advertising its routes, until Tailscale removed its ephemeral node, which it does only some time after the node goes offline. An alert on offline routers fired for each one, for as long as it was listed. `router-setup.sh` now installs `tailscale-leave.service`, ordered after `tailscaled` and the network so that it stops before them. As it stops, `tailscale-leave.sh` runs `tailscale logout` when the system is powering off or halting, and a logged-out ephemeral node is removed at once. A reboot keeps the node, so its address and name stay the same. A crash or a lost instance runs nothing, so such a router is still listed offline. The logout is bounded to 30 seconds and never fails the shutdown. The next start into service joins again, as every boot already does. Only `router-setup.sh` changes: a consumer bumps `RouterSetupVersion` to this release, and its next apply replaces the routers by instance refresh. See `docs/safety.md`.
+
 ## v1.37.0
 
 - **`cmd/api-exporter`: each device's authorization and key expiry (additive).** Two series per device, with the same labels (`id`, `name`, `hostname`): `tailscale_devices_authorized` (1 when the device is authorized on the tailnet, 0 when it waits for an admin's approval) and `tailscale_devices_key_expiry_timestamp` (when its node key expires, in seconds since the epoch). The key expiry series is absent for a device whose key expiry is disabled and for one the API gives no expiry date; it is never 0. They let an alert fire on a router's key expiring, expired, or waiting for approval. The OAuth scopes are unchanged: `devices:core:read` and `devices:routes:read`. See `docs/reference.md`, "cmd/api-exporter".

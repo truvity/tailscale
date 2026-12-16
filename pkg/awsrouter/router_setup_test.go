@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -1217,4 +1218,102 @@ func TestValidateRouterSetupVersion(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+}
+
+// ── The router leaves the tailnet when it powers off ───────────────────
+
+func TestRouterSetupInstallsTheLeaveUnit(t *testing.T) {
+	root, _ := routerSetupHarness(t, baseEnv, nil, noopSystemFuncs)
+
+	unit := mustRead(t, filepath.Join(root, "etc/systemd/system/tailscale-leave.service"))
+	assert.Contains(t, unit, "After=network-online.target network.target tailscaled.service\n",
+		"it stops before tailscaled and the network, so the logout reaches the control plane")
+	assert.Contains(t, unit, "ExecStop=/usr/local/sbin/tailscale-leave.sh\n")
+	assert.Contains(t, unit, "RemainAfterExit=yes\n", "it is active from boot, so systemd runs its stop at shutdown")
+	assert.Contains(t, unit, "WantedBy=multi-user.target\n")
+
+	leave, err := os.Stat(filepath.Join(root, "usr/local/sbin/tailscale-leave.sh"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), leave.Mode().Perm())
+
+	assert.Contains(t, mustRead(t, filepath.Join(root, "calls.log")), "svc_enable_now tailscale-leave.service\n")
+}
+
+// runLeave runs the leave script router-setup.sh writes, with systemctl
+// answering list-jobs with jobs (one unit name a line) and tailscale
+// stubbed by tailscaleBody. Every stub call is appended to calls.
+func runLeave(t *testing.T, jobs []string, tailscaleBody string) (output, calls string) {
+	t.Helper()
+
+	root, _ := routerSetupHarness(t, baseEnv, nil, noopSystemFuncs)
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o755))
+
+	log := filepath.Join(tmp, "calls")
+	require.NoError(t, os.WriteFile(log, nil, 0o644))
+	stub := func(name, body string) {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name),
+			[]byte("#!/bin/bash\necho \""+name+" $*\" >> "+shellQuote(log)+"\n"+body+"\n"), 0o755))
+	}
+
+	var listing strings.Builder
+	for i, job := range jobs {
+		listing.WriteString(strings.Join([]string{strconv.Itoa(i + 1), job, "start", "waiting"}, " ") + "\n")
+	}
+	stub("systemctl", `[ "$1" = list-jobs ] && printf '%s' `+shellQuote(listing.String())+`; exit 0`)
+	if tailscaleBody != "" {
+		stub("tailscale", tailscaleBody)
+	}
+
+	cmd := exec.Command("bash", filepath.Join(root, "usr/local/sbin/tailscale-leave.sh"))
+	// No tailscale on PATH unless stubbed: the system's own must not run.
+	cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "the leave never fails the shutdown:\n%s", out)
+
+	return string(out), mustRead(t, log)
+}
+
+func TestLeaveScriptLogsOutWhenPoweringOff(t *testing.T) {
+	for _, target := range []string{"poweroff.target", "halt.target"} {
+		t.Run(target, func(t *testing.T) {
+			out, calls := runLeave(t, []string{"tailscale-leave.service", target}, "exit 0")
+			assert.Contains(t, calls, "tailscale logout\n")
+			assert.Contains(t, out, "logged out, the node is removed from the tailnet")
+		})
+	}
+}
+
+func TestLeaveScriptStaysOnAReboot(t *testing.T) {
+	for _, target := range []string{"reboot.target", "kexec.target"} {
+		t.Run(target, func(t *testing.T) {
+			out, calls := runLeave(t, []string{"tailscale-leave.service", target}, "exit 0")
+			assert.NotContains(t, calls, "tailscale")
+			assert.Contains(t, out, "rebooting: staying on the tailnet")
+		})
+	}
+}
+
+// A stop of the unit alone, with no shutdown queued, keeps the router in
+// service.
+func TestLeaveScriptStaysWhenNotPoweringOff(t *testing.T) {
+	out, calls := runLeave(t, []string{"tailscale-leave.service"}, "exit 0")
+	assert.NotContains(t, calls, "tailscale")
+	assert.Contains(t, out, "not powering off: staying on the tailnet")
+}
+
+func TestLeaveScriptSurvivesAFailedLogout(t *testing.T) {
+	out, calls := runLeave(t, []string{"poweroff.target"}, "exit 1")
+	assert.Contains(t, calls, "tailscale logout\n")
+	assert.Contains(t, out, "the logout failed")
+}
+
+func TestLeaveScriptWithoutTailscale(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/tailscale"); err == nil {
+		t.Skip("tailscale is installed on this host")
+	}
+
+	out, _ := runLeave(t, []string{"poweroff.target"}, "")
+	assert.Contains(t, out, "no tailscale installed")
 }
