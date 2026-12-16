@@ -213,6 +213,13 @@ aws autoscaling terminate-instance-in-auto-scaling-group \
 or roll the whole fleet with
 `aws autoscaling start-instance-refresh --auto-scaling-group-name <environment>-tailscale-<tailnet>`.
 
+A router that powers off (stopped into the warm pool, or terminated by a
+refresh, a scale-in or the command above) logs itself out of the tailnet as it
+stops, and its ephemeral node is removed at once, so it does not linger offline
+in the device list. A reboot keeps the node. A router that crashes or is lost
+runs nothing on its way out: it stays listed offline until Tailscale removes
+it, which is what an alert on offline routers should catch.
+
 ## Host-certificate renewal: the principal pattern is the real boundary
 
 `HostCertConfig` lets a router sign its own SSH host key with a
