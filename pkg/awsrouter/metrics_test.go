@@ -87,11 +87,11 @@ func TestUserDataMetricsStagesConfig(t *testing.T) {
 }
 
 func TestMetricsPolicy(t *testing.T) {
-	none, err := metricsPolicy(exampleConfig(), "123456789012")
+	none, err := metricsPolicy(exampleConfig(), "acct")
 	require.NoError(t, err)
 	assert.Nil(t, none)
 
-	p, err := metricsPolicy(metricsConfig(), "123456789012")
+	p, err := metricsPolicy(metricsConfig(), "acct")
 	require.NoError(t, err)
 	require.NotNil(t, p)
 	assert.Equal(t, "metrics-token", p.Name)
@@ -110,7 +110,7 @@ func TestMetricsPolicy(t *testing.T) {
 	require.Len(t, got.Statement, 2)
 
 	assert.Equal(t, []string{"ssm:GetParameter"}, got.Statement[0].Action)
-	assert.Equal(t, "arn:aws:ssm:eu-west-1:123456789012:parameter/example/metrics/token", got.Statement[0].Resource)
+	assert.Equal(t, "arn:aws:ssm:eu-west-1:acct:parameter/example/metrics/token", got.Statement[0].Resource)
 
 	assert.Equal(t, []string{"kms:Decrypt"}, got.Statement[1].Action)
 	assert.Equal(t, "alias/example/data", got.Statement[1].Condition["ForAnyValue:StringEquals"]["kms:ResourceAliases"])
@@ -120,7 +120,7 @@ func TestMetricsPolicyDefaultKey(t *testing.T) {
 	c := metricsConfig()
 	c.Metrics.TokenKMSKeyAlias = ""
 
-	p, err := metricsPolicy(c, "123456789012")
+	p, err := metricsPolicy(c, "acct")
 	require.NoError(t, err)
 
 	doc, err := p.Policy(asg.PolicyContext{})
