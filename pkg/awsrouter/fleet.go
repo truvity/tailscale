@@ -112,6 +112,10 @@ type (
 		// no EC2 action, as before.
 		AcceptRoutes []string
 
+		// Metrics pushes each router's own metrics to a Prometheus remote
+		// write endpoint (see MetricsConfig). nil is off.
+		Metrics *MetricsConfig
+
 		Network NetworkTags
 	}
 
@@ -329,6 +333,7 @@ func (a FleetArgs) InstanceConfig(vpcID pulumi.IDOutput, subnets []pulumi.IDOutp
 		Image:                   a.Image,
 		AcceptRoutes:            accept,
 		LocalCIDRs:              local,
+		Metrics:                 a.Metrics,
 	}
 }
 

@@ -235,6 +235,12 @@ type (
 		// ranges the router keeps on the VPC whatever the tailnet
 		// advertises. Rendered only with AcceptRoutes.
 		LocalCIDRs []string
+
+		// Metrics pushes the router's own metrics, tailscaled's and the
+		// host's, to a Prometheus remote write endpoint — see metrics.go.
+		// nil, or Metrics.Enabled false (the default): the user data and
+		// the role are exactly as they were before this input existed.
+		Metrics *MetricsConfig
 	}
 
 	// ImageConfig selects the router's image within one family: Amazon's
@@ -308,6 +314,13 @@ type (
 		LocalCIDRs            string // LOCAL_CIDRS, comma-separated; rendered only with AcceptRoutes
 		SetupScriptURL        string // where the bootstrap downloads router-setup.sh from
 		SetupScriptSHA256     string // pinned digest; a mismatch is refused, fail closed
+
+		// Metrics is rendered only when set (metrics.go): Tailnet is the
+		// series' tailnet label, MetricsCABundleLines the CA bundle's
+		// lines (nil when there is none).
+		Tailnet              string
+		Metrics              *MetricsConfig
+		MetricsCABundleLines []string
 	}
 )
 
@@ -466,6 +479,10 @@ func CreateTailscaleInstance(
 	}
 
 	if err := config.validateAcceptRoutes(); err != nil {
+		return nil, err
+	}
+
+	if err := config.validateMetrics(); err != nil {
 		return nil, err
 	}
 
@@ -811,13 +828,23 @@ func rolePolicies(config TailscaleInstanceConfig, accountID string) ([]asg.Inlin
 		policies = append(policies, *accept)
 	}
 
+	metrics, err := metricsPolicy(config, accountID)
+	if err != nil {
+		return nil, err
+	}
+
+	if metrics != nil {
+		policies = append(policies, *metrics)
+	}
+
 	// No AmazonSSMManagedInstanceCore: it grants ssm:GetParameter(s) on
 	// every parameter in the account (which, with kms-decrypt-ssm above,
 	// reads every default-key SecureString) and routers run no Session
 	// Manager shell. Break-glass is replacing the instance; diagnosis is
 	// the serial console output (docs/safety.md, "Routers: access,
 	// diagnosis and break-glass"). A fourth, accept-routes, comes only with
-	// AcceptRoutes (acceptroutes.go).
+	// AcceptRoutes (acceptroutes.go), and metrics-token only with Metrics
+	// (metrics.go).
 	return policies, nil
 }
 
@@ -845,6 +872,9 @@ func buildTailscaleUserData(config TailscaleInstanceConfig) string {
 		AcceptRoutes:              strings.Join(config.AcceptRoutes, ","),
 		RouteTableIDs:             strings.Join(config.RouteTableIDs, ","),
 		LocalCIDRs:                strings.Join(config.LocalCIDRs, ","),
+		Tailnet:                   config.Tailnet,
+		Metrics:                   config.metricsParams(),
+		MetricsCABundleLines:      config.metricsCABundleLines(),
 		SetupScriptURL:            RouterSetupURL(config.RouterSetupVersion),
 		SetupScriptSHA256:         RouterSetupSHA256(),
 	}); err != nil {
