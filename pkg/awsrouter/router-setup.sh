@@ -819,6 +819,7 @@ setup_metrics() {
     log "metrics extract fail"
     return 0
   fi
+  mkdir -p "$ROOT/usr/local/bin"
   install -m 0755 "$d/$dir/node_exporter" "$ROOT/usr/local/bin/node_exporter"
   rm -rf "$d"
 
