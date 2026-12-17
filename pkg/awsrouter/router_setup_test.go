@@ -1317,3 +1317,178 @@ func TestLeaveScriptWithoutTailscale(t *testing.T) {
 	out, _ := runLeave(t, []string{"poweroff.target"}, "")
 	assert.Contains(t, out, "no tailscale installed")
 }
+
+// ── Metrics: Alloy pushes the router's own metrics ─────────────────────
+
+func metricsEnv() string {
+	return baseEnv + `METRICS="true"
+TAILNET="acme"
+METRICS_ALLOY_VERSION="1.23.0"
+METRICS_ALLOY_SHA256="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+METRICS_URL="https://metrics.example.internal/api/v1/write"
+METRICS_TOKEN_SSM_PATH="/example/metrics/token"
+`
+}
+
+// metricsFuncs answers for what a test host lacks: the zip member, the
+// instance metadata and the short hostname.
+const metricsFuncs = noopSystemFuncs + `
+extract_zip_member() {
+  echo "extract_zip_member $*" >> "$ROOT/calls.log"
+  printf 'fixture-binary-for:%s\n' "$1" > "$3"
+}
+metadata() {
+  case "$1" in
+    instance-id) echo i-0123456789abcdef0 ;;
+    placement/availability-zone) echo eu-west-1a ;;
+    *) return 1 ;;
+  esac
+}
+short_hostname() { echo ip-10-0-1-2; }
+`
+
+func TestRouterSetupMetricsInstall(t *testing.T) {
+	staged := map[string]string{"metrics-ca.pem": testCABundlePEM}
+
+	root, _ := routerSetupHarness(t, metricsEnv(), staged, metricsFuncs)
+
+	bin := filepath.Join(root, "usr/local/bin/alloy")
+	assert.Contains(t, mustRead(t, bin), "fixture-binary-for:")
+	info, err := os.Stat(bin)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+
+	calls := mustRead(t, filepath.Join(root, "calls.log"))
+	assert.Contains(t, calls,
+		"fetch_verify https://github.com/grafana/alloy/releases/download/v1.23.0/alloy-linux-arm64.zip "+
+			root+"/var/tmp/metrics-install/alloy-linux-arm64.zip "+strings.Repeat("b", 64))
+	assert.Contains(t, calls, "ensure_user_group alloy alloy")
+	assert.Contains(t, calls, "svc_enable_now metrics-token.timer")
+	assert.Contains(t, calls, "svc_enable_now metrics-tailscaled.timer")
+	assert.Contains(t, calls, "svc_enable_now alloy.service")
+	mustNotExist(t, filepath.Join(root, "var/tmp/metrics-install"))
+
+	assert.Equal(t, testCABundlePEM, mustRead(t, filepath.Join(root, "etc/alloy/ca.pem")))
+
+	cfg := mustRead(t, filepath.Join(root, "etc/alloy/config.alloy"))
+	for _, want := range []string{
+		`directory = "/var/lib/alloy/textfile"`,
+		`tailnet           = "acme"`,
+		`hostname          = "ip-10-0-1-2"`,
+		`instance_id       = "i-0123456789abcdef0"`,
+		`availability_zone = "eu-west-1a"`,
+		`url               = "https://metrics.example.internal/api/v1/write"`,
+		`bearer_token_file = "/etc/alloy/token"`,
+		`ca_file = "/etc/alloy/ca.pem"`,
+	} {
+		assert.Contains(t, cfg, want)
+	}
+
+	unit := mustRead(t, filepath.Join(root, "etc/systemd/system/alloy.service"))
+	for _, want := range []string{
+		"User=alloy",
+		"Environment=GOMEMLIMIT=100MiB",
+		"--server.http.listen-addr=127.0.0.1:12345",
+		"--disable-reporting",
+		"MemoryMax=200M",
+		"After=network-online.target metrics-token.service",
+	} {
+		assert.Contains(t, unit, want)
+	}
+
+	tsd := mustRead(t, filepath.Join(root, "etc/systemd/system/metrics-tailscaled.service"))
+	assert.Contains(t, tsd, "ExecStart=/usr/bin/tailscale metrics write /var/lib/alloy/textfile/tailscaled.prom")
+	assert.Contains(t, mustRead(t, filepath.Join(root, "etc/systemd/system/metrics-tailscaled.timer")), "OnUnitActiveSec=30s")
+	assert.Contains(t, mustRead(t, filepath.Join(root, "etc/systemd/system/metrics-token.timer")), "OnUnitActiveSec=1h")
+
+	token := mustRead(t, filepath.Join(root, "usr/local/sbin/metrics-token.sh"))
+	assert.Contains(t, token, `--name "/example/metrics/token" --with-decryption`)
+	assert.Contains(t, token, `--region "eu-west-1"`)
+	assert.Contains(t, token, `printf '%s' "$value" >"$tmp"`)
+	assert.NotContains(t, token, "echo \"$value", "the token is never printed")
+
+	// Nothing listens: the firewall is untouched by the metrics install.
+	assert.NotContains(t, calls, "fw --add-port")
+}
+
+func TestRouterSetupMetricsNoCABundle(t *testing.T) {
+	root, _ := routerSetupHarness(t, metricsEnv(), nil, metricsFuncs)
+
+	mustNotExist(t, filepath.Join(root, "etc/alloy/ca.pem"))
+	assert.NotContains(t, mustRead(t, filepath.Join(root, "etc/alloy/config.alloy")), "ca_file")
+}
+
+// A checksum mismatch fails closed: nothing is installed or started, and
+// the router itself still comes up.
+func TestRouterSetupMetricsChecksumMismatchFailsClosed(t *testing.T) {
+	badFetch := metricsFuncs + `
+fetch_verify() { echo "fetch_verify $*" >> "$ROOT/calls.log"; return 1; }
+`
+
+	root, out := routerSetupHarness(t, metricsEnv(), nil, badFetch)
+
+	assert.Contains(t, out, "metrics checksum fail")
+	mustNotExist(t, filepath.Join(root, "usr/local/bin/alloy"))
+	mustNotExist(t, filepath.Join(root, "etc/systemd/system/alloy.service"))
+
+	calls := mustRead(t, filepath.Join(root, "calls.log"))
+	assert.NotContains(t, calls, "extract_zip_member")
+	assert.NotContains(t, calls, "alloy.service")
+	assert.Contains(t, calls, "svc_enable_now tailscale-leave.service", "the rest of the setup still runs")
+}
+
+func TestRouterSetupMetricsOffByDefault(t *testing.T) {
+	root, _ := routerSetupHarness(t, baseEnv, nil, metricsFuncs)
+
+	mustNotExist(t, filepath.Join(root, "usr/local/bin/alloy"))
+	mustNotExist(t, filepath.Join(root, "etc/alloy"))
+	assert.NotContains(t, mustRead(t, filepath.Join(root, "calls.log")), "alloy")
+}
+
+// runMetricsToken runs the token script with a stub aws CLI that prints
+// awsOut and exits awsExit, against a throwaway token path.
+func runMetricsToken(t *testing.T, awsOut string, awsExit int) (output, tokenPath string, ok bool) {
+	t.Helper()
+
+	root, _ := routerSetupHarness(t, metricsEnv(), nil, metricsFuncs)
+	script := mustRead(t, filepath.Join(root, "usr/local/sbin/metrics-token.sh"))
+
+	dir := t.TempDir()
+	tokenPath = filepath.Join(dir, "token")
+	script = strings.Replace(script, "TOKEN_FILE=/etc/alloy/token", "TOKEN_FILE="+tokenPath, 1)
+	script = strings.Replace(script, `chown root:alloy "$tmp" && `, "", 1)
+
+	bin := filepath.Join(dir, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "aws"),
+		[]byte("#!/bin/bash\nprintf '%s' "+shellQuote(awsOut)+"\nexit "+strconv.Itoa(awsExit)+"\n"), 0o755))
+
+	path := filepath.Join(dir, "metrics-token.sh")
+	require.NoError(t, os.WriteFile(path, []byte(script), 0o755))
+
+	cmd := exec.Command("bash", path)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+
+	return string(out), tokenPath, err == nil
+}
+
+func TestMetricsTokenWritesTheTokenWithoutPrintingIt(t *testing.T) {
+	out, path, ok := runMetricsToken(t, "s3cret-token", 0)
+
+	require.True(t, ok, out)
+	assert.Equal(t, "s3cret-token", mustRead(t, path))
+	assert.NotContains(t, out, "s3cret-token")
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o640), info.Mode().Perm())
+}
+
+func TestMetricsTokenKeepsTheOldTokenWhenTheReadFails(t *testing.T) {
+	out, path, ok := runMetricsToken(t, "", 255)
+
+	assert.False(t, ok)
+	assert.Contains(t, out, "could not read the token parameter")
+	mustNotExist(t, path)
+}
