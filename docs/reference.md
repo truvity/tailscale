@@ -428,7 +428,7 @@ func routerFleet(
 | `AcceptRoutes` | empty (off) | tailnet ranges the VPC reaches through the router; see "Accepted routes" below. `DeployFleet` fills it, with the two fields after it, from `FleetArgs.AcceptRoutes` |
 | `RouteTableIDs` | empty | the VPC route tables whose routes to `AcceptRoutes` the routers point at themselves. Required with `AcceptRoutes`, refused without |
 | `LocalCIDRs` | empty | the fleet's own space (VPC CIDR and extras): the sources masqueraded toward `AcceptRoutes`, kept on the VPC in the main routing table |
-| `Metrics` | `nil` (off) | pushes the router's own metrics to a Prometheus remote write endpoint with Grafana Alloy — see `MetricsConfig` below. `DeployFleet` takes it from `FleetArgs.Metrics` |
+| `Metrics` | `nil` (off) | serves the router's own metrics with node_exporter to a scraper in its VPC — see `MetricsConfig` below. `DeployFleet` takes it from `FleetArgs.Metrics` |
 
 ### `OPKSSHConfig`
 
@@ -471,42 +471,44 @@ outright, never escaped), the same discipline `OPKSSHConfig`'s tokens take.
 
 ### `MetricsConfig`
 
-`nil`, or `Enabled: false`, is the default: no metrics are pushed, the role
-gains nothing, and the user data is byte-for-byte what it would be without
-this input. Set `Enabled: true` once every other field is populated, the same
-staged-rollout convention `OPKSSHConfig` takes.
+`nil`, or `Enabled: false`, is the default: the router serves no metrics, and
+the security group, the instance tags and the user data are byte-for-byte what
+they would be without this input. Set `Enabled: true` once every other field
+is populated, the same staged-rollout convention `OPKSSHConfig` takes.
 
 A control-plane view (`cmd/api-exporter`) sees a router from outside: online,
 routes approved, key expiry. `Metrics` adds what only the router knows:
 tailscaled's health warnings, its dropped packets by reason and its traffic
 (its [user metrics](https://tailscale.com/kb/1482/client-metrics)), and the
 instance's CPU, memory, disk and network. `router-setup.sh` installs the
-pinned [Grafana Alloy](https://github.com/grafana/alloy) release, verified
-against its sha256 (a mismatch installs nothing, and the router comes up
-without metrics). Alloy runs as its own user, with `GOMEMLIMIT=100MiB`, a
-200 MB systemd memory cap and its UI on `127.0.0.1` only. A timer writes
-`tailscale metrics write` into Alloy's textfile directory every 30 seconds;
-tailscaled's own debug listener stays off. Another timer reads the token
-parameter at boot and hourly into `/etc/alloy/token` (`0640`, group `alloy`),
-so a rotated token reaches running routers within the hour. Alloy's
-write-ahead log holds samples while the endpoint is unreachable. Nothing
-listens and the security group is unchanged.
+pinned [Prometheus node_exporter](https://github.com/prometheus/node_exporter)
+release, verified against its sha256 (a mismatch installs nothing, and the
+router comes up without metrics). node_exporter runs as its own user under
+systemd, hardened, with a 64 MB memory cap, and listens on the instance's
+private VPC address and `Port` only, never on `tailscale0`; without that
+address from the instance metadata it is not started. A timer writes
+`tailscale metrics write` into its textfile directory every 30 seconds;
+tailscaled's own debug listener stays off.
 
-Every series carries `tailnet`, `hostname` (the router's host name, which is
-its name on the tailnet), `instance_id` and `availability_zone`.
+The router holds no credential and pushes nothing. The security group gains
+one rule, TCP `Port` from `SourceCIDRs`, and the router's firewall admits the
+port from the same ranges alone. A scraper in those ranges finds the routers
+by EC2 discovery on two instance tags the launch template sets with
+`Metrics`: `Tailnet` (the fleet's tailnet, `TagTailnet`) and
+`TailscaleMetricsPort` (the port, `TagMetricsPort`). A router's name on the
+tailnet is its AWS-assigned host name, so the first label of the instance's
+private DNS name is the `hostname` a control-plane view reports for it.
 
 | Field | Notes |
 |---|---|
 | `Enabled` | off by default |
-| `AlloyVersion` | the Alloy release, `"X.Y.Z"` (no leading `v`); the router downloads `alloy-linux-arm64.zip` from its GitHub release (`AlloyURL`) |
-| `AlloySHA256` | that archive's sha256, lowercase hex, as the release's `SHA256SUMS` lists it |
-| `URL` | the remote write endpoint, an `https://` URL |
-| `TokenSSMPath` | the SecureString parameter, in the fleet's account and region, holding the bearer token. The role gains `ssm:GetParameter` on it alone (inline policy `metrics-token`) |
-| `TokenKMSKeyAlias` | the alias of the parameter's KMS key, without `alias/`; empty is `aws/ssm`. The role may decrypt with that alias alone |
-| `CABundle` | a PEM bundle the endpoint's certificate chains to, used as Alloy's only trust for it; empty is the OS trust store |
+| `NodeExporterVersion` | the node_exporter release, `"X.Y.Z"` (no leading `v`); the router downloads `node_exporter-X.Y.Z.linux-arm64.tar.gz` from its GitHub release (`NodeExporterURL`) |
+| `NodeExporterSHA256` | that archive's sha256, lowercase hex, as the release's `sha256sums.txt` lists it |
+| `Port` | the TCP port, 1024 to 65535 and not WireGuard's; `0` is `DefaultMetricsPort`, 9100 |
+| `SourceCIDRs` | the IPv4 ranges that may scrape, at least one; `0.0.0.0/0` is refused |
 
-The archive is about 125 MB and is downloaded at every boot into
-`/var/tmp`, then removed; the binary stays in `/usr/local/bin/alloy`.
+The archive is about 12 MB and is downloaded at every boot into
+`/var/tmp`, then removed; the binary stays in `/usr/local/bin/node_exporter`.
 
 The result, `*TailscaleInstanceResult`, carries `SecurityGroupID`,
 `InstanceProfileID`, `LaunchTemplateID` and `ASGID`.
@@ -519,8 +521,8 @@ before it used the library, so a stack that moves to it replaces nothing.
 
 | Resource | Shape |
 |---|---|
-| security group | ingress UDP 41641 (WireGuard) from anywhere, egress everything; **no TCP port** |
-| IAM role and instance profile | trusted by EC2; three inline policies and nothing else: `ssm:GetParameter(s)` on the one `SSMAuthKeyPath` parameter; `kms:Decrypt` on keys aliased `alias/aws/ssm`; `autoscaling:CompleteLifecycleAction` on its own ASG. No EC2 permission and no managed policy. `AcceptRoutes` adds `accept-routes`, and `Metrics` adds `metrics-token` (see `MetricsConfig`) |
+| security group | ingress UDP 41641 (WireGuard) from anywhere, egress everything; **no TCP port**, except `Metrics`' port from its `SourceCIDRs` (see `MetricsConfig`) |
+| IAM role and instance profile | trusted by EC2; three inline policies and nothing else: `ssm:GetParameter(s)` on the one `SSMAuthKeyPath` parameter; `kms:Decrypt` on keys aliased `alias/aws/ssm`; `autoscaling:CompleteLifecycleAction` on its own ASG. No EC2 permission and no managed policy. `AcceptRoutes` adds `accept-routes`; `Metrics` adds nothing |
 | launch template | the newest Amazon Linux 2023 arm64 image (see below), `t4g.micro`, the `RootVolume` root EBS volume (8 GiB `gp3`, encrypted, by default), a public address, IMDSv2 required with hop limit 2, the cloud-init user data; each change is a new default version |
 | auto-scaling group | the sizes above; a rolling instance refresh on every launch-template change that launches the replacement first (minimum healthy 100%, maximum healthy 200%, a 300-second warm-up), so a VPC never loses its last router; optional warm pool (`Stopped`) |
 | lifecycle hook | `<name>-launch` on launch: a router is in service only after it has joined; no signal in 900 seconds abandons it |

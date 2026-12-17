@@ -113,20 +113,13 @@ fetch_verify() {
 extract_binary() {
   tar -xzf "$1" -C "$2" "$3"
 }
-# extract_zip_member writes member $2 of zip $1 to the file $3. Stubbed
-# by a test for the same reason as extract_binary.
-extract_zip_member() {
-  unzip -p "$1" "$2" >"$3"
-}
-# metadata reads one instance metadata path (IMDSv2); short_hostname is
-# the name the router has on the tailnet. Functions so a test, which has
-# no instance metadata, can answer for them.
+# metadata reads one instance metadata path (IMDSv2). A function so a
+# test, which has no instance metadata, can answer for it.
 metadata() {
   local token
   token=$(curl -sf -m 5 -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60") || return 1
   curl -sf -m 5 -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1"
 }
-short_hostname() { hostname -s; }
 # The swap file's host operations: free space, allocation and
 # activation. Functions for the same reason as the ones above: a test
 # cannot swapon, and picks the free space it wants to exercise.
@@ -780,191 +773,99 @@ WantedBy=timers.target
 EOF
 }
 
-# ── Metrics: the router's own view, pushed (metrics.go) ──────────────
+# ── Metrics: the router's own view, served for a scraper (metrics.go) ─
 #
-# Grafana Alloy, pinned and checksum-verified, runs as its own user. Its
-# built-in node exporter reads the host and a textfile directory, into
-# which a timer writes tailscaled's user metrics (`tailscale metrics
-# write`) every 30 seconds; Alloy pushes both by Prometheus remote write
-# to METRICS_URL. The bearer token comes from the SSM parameter
-# METRICS_TOKEN_SSM_PATH, read by the router's role at boot and hourly
-# into a file only Alloy's group can read; it is never printed. Alloy's
-# UI listens on 127.0.0.1 only, and nothing else listens: the router
-# opens no port. Every failure here is logged and leaves the router as it
-# would be without metrics: the push is an observer, never a reason for
-# a router not to route.
+# Prometheus node_exporter, pinned and checksum-verified, runs as its own
+# user and listens on this router's private VPC address only, on
+# METRICS_PORT; the firewall admits that port from METRICS_SOURCE_CIDRS
+# alone, as the security group does. A timer writes tailscaled's user
+# metrics (`tailscale metrics write`) into node_exporter's textfile
+# directory every 30 seconds. The router holds no credential and pushes
+# nothing: a cluster's metrics agent scrapes it. Every failure here is
+# logged and leaves the router as it would be without metrics: the
+# endpoint is an observer, never a reason for a router not to route.
 metrics_enabled() {
   [ "${METRICS:-false}" = "true" ]
 }
 
-setup_metrics() {
-  local d archive member ca_block instance_id zone host
-  # /var/tmp, not /tmp: /tmp is memory on AL2023, and the archive is
-  # over 100 MB on an instance with 1 GiB.
-  d="$ROOT/var/tmp/metrics-install"
-  archive="alloy-linux-arm64.zip"
-  member="alloy-linux-arm64"
-  mkdir -p "$d"
+# metrics_firewall admits METRICS_PORT/tcp from each METRICS_SOURCE_CIDRS
+# entry on the VPC side, by a rich rule each (permanent; main reloads).
+metrics_firewall() {
+  local cidr
+  for cidr in ${METRICS_SOURCE_CIDRS//,/ }; do
+    fw --permanent --zone=public \
+      --add-rich-rule="rule family=\"ipv4\" source address=\"$cidr\" port port=\"$METRICS_PORT\" protocol=\"tcp\" accept" ||
+      log "metrics: firewalld refused the rule for $cidr"
+  done
+}
 
+setup_metrics() {
+  local d archive dir addr
+  d="$ROOT/var/tmp/metrics-install"
+  archive="node_exporter-${METRICS_NODE_EXPORTER_VERSION}.linux-arm64.tar.gz"
+  dir="node_exporter-${METRICS_NODE_EXPORTER_VERSION}.linux-arm64"
+  rm -rf "$d"
+  mkdir -p "$d"
   if ! fetch_verify \
-    "https://github.com/grafana/alloy/releases/download/v${METRICS_ALLOY_VERSION}/${archive}" \
-    "$d/$archive" "$METRICS_ALLOY_SHA256"; then
+    "https://github.com/prometheus/node_exporter/releases/download/v${METRICS_NODE_EXPORTER_VERSION}/${archive}" \
+    "$d/$archive" "$METRICS_NODE_EXPORTER_SHA256"; then
     rm -rf "$d"
     log "metrics checksum fail"
     return 0
   fi
-
-  mkdir -p "$ROOT/usr/local/bin"
-  if ! extract_zip_member "$d/$archive" "$member" "$ROOT/usr/local/bin/alloy"; then
-    rm -rf "$d" "$ROOT/usr/local/bin/alloy"
+  mkdir -p "$d/$dir"
+  if ! extract_binary "$d/$archive" "$d" "$dir/node_exporter"; then
+    rm -rf "$d"
     log "metrics extract fail"
     return 0
   fi
+  install -m 0755 "$d/$dir/node_exporter" "$ROOT/usr/local/bin/node_exporter"
   rm -rf "$d"
-  chmod 0755 "$ROOT/usr/local/bin/alloy"
 
-  ensure_user_group alloy alloy
-  mkdir -p "$ROOT/etc/alloy" "$ROOT/var/lib/alloy/data" "$ROOT/var/lib/alloy/textfile"
-  own root:alloy "$ROOT/etc/alloy"
-  chmod 0750 "$ROOT/etc/alloy"
-  own alloy:alloy "$ROOT/var/lib/alloy/data"
-  chmod 0750 "$ROOT/var/lib/alloy/data"
-  chmod 0755 "$ROOT/var/lib/alloy/textfile"
-
-  ca_block=""
-  if [ -f "$CONF_DIR/metrics-ca.pem" ]; then
-    install -m 0644 "$CONF_DIR/metrics-ca.pem" "$ROOT/etc/alloy/ca.pem"
-    ca_block='
-    tls_config {
-      ca_file = "/etc/alloy/ca.pem"
-    }'
+  if ! addr=$(metadata local-ipv4) || [ -z "$addr" ]; then
+    log "metrics: no private address from the instance metadata; not started"
+    return 0
   fi
 
-  # The labels every series carries. hostname is the router's name on the
-  # tailnet, so a control-plane view of the same device joins on it.
-  instance_id=$(metadata instance-id) || instance_id=unknown
-  zone=$(metadata placement/availability-zone) || zone=unknown
-  host=$(short_hostname) || host=unknown
+  ensure_user_group node_exporter node_exporter
+  mkdir -p "$ROOT/var/lib/node_exporter/textfile"
+  chmod 0755 "$ROOT/var/lib/node_exporter/textfile"
 
-  cat >"$ROOT/etc/alloy/config.alloy" <<EOF
-// Written by router-setup.sh (metrics.go). Host metrics and tailscaled's
-// user metrics (the textfile directory), pushed by remote write.
-prometheus.exporter.unix "host" {
-  textfile {
-    directory = "/var/lib/alloy/textfile"
-  }
-}
-
-prometheus.scrape "host" {
-  targets         = prometheus.exporter.unix.host.targets
-  forward_to      = [prometheus.remote_write.store.receiver]
-  job_name        = "tailscale-router"
-  scrape_interval = "60s"
-}
-
-prometheus.remote_write "store" {
-  external_labels = {
-    tailnet           = "$TAILNET",
-    hostname          = "$host",
-    instance_id       = "$instance_id",
-    availability_zone = "$zone",
-  }
-
-  endpoint {
-    url               = "$METRICS_URL"
-    bearer_token_file = "/etc/alloy/token"$ca_block
-  }
-}
-EOF
-  own root:alloy "$ROOT/etc/alloy/config.alloy"
-  chmod 0640 "$ROOT/etc/alloy/config.alloy"
-
-  # REGION and METRICS_TOKEN_SSM_PATH are substituted now; everything else
-  # is escaped and evaluated when the script runs.
-  mkdir -p "$ROOT/usr/local/sbin"
-  cat >"$ROOT/usr/local/sbin/metrics-token.sh" <<EOF
-#!/bin/bash
-# metrics-token.sh: the remote write token from SSM into /etc/alloy/token,
-# readable by root and the alloy group alone. Prints no token.
-set -uo pipefail
-TOKEN_FILE=/etc/alloy/token
-value=\$(aws ssm get-parameter --name "$METRICS_TOKEN_SSM_PATH" --with-decryption \\
-  --query Parameter.Value --output text --region "$REGION" 2>/dev/null) || value=""
-if [ -z "\$value" ]; then
-  echo "metrics-token: could not read the token parameter; the file is unchanged"
-  exit 1
-fi
-umask 077
-tmp=\$(mktemp "\$TOKEN_FILE.XXXXXX") || exit 1
-printf '%s' "\$value" >"\$tmp"
-value=""
-chown root:alloy "\$tmp" && chmod 0640 "\$tmp" && mv -f "\$tmp" "\$TOKEN_FILE"
-EOF
-  chmod 0755 "$ROOT/usr/local/sbin/metrics-token.sh"
-
-  mkdir -p "$ROOT/etc/systemd/system"
-  cat >"$ROOT/etc/systemd/system/alloy.service" <<'EOF'
+  cat >"$ROOT/etc/systemd/system/node_exporter.service" <<EOF
 [Unit]
-Description=Grafana Alloy: push this router's metrics
-# The token first, when it can be read; Alloy re-reads the file on every
-# request, so a token that comes later is still used.
-Wants=network-online.target metrics-token.service
-After=network-online.target metrics-token.service
+Description=Prometheus node_exporter: this router's metrics for its VPC's scraper
+Wants=network-online.target
+After=network-online.target
 
 [Service]
-User=alloy
-Group=alloy
-Environment=GOMEMLIMIT=100MiB
-ExecStart=/usr/local/bin/alloy run --server.http.listen-addr=127.0.0.1:12345 --storage.path=/var/lib/alloy/data --disable-reporting /etc/alloy/config.alloy
+User=node_exporter
+Group=node_exporter
+ExecStart=/usr/local/bin/node_exporter --web.listen-address=${addr}:${METRICS_PORT} --collector.textfile.directory=/var/lib/node_exporter/textfile
 Restart=always
 RestartSec=10
-MemoryMax=200M
-NoNewPrivileges=yes
+MemoryMax=64M
+NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/alloy/data
-ProtectHome=yes
-PrivateTmp=yes
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-  cat >"$ROOT/etc/systemd/system/metrics-token.service" <<'EOF'
-[Unit]
-Description=Read the metrics remote write token from SSM
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/metrics-token.sh
-StandardOutput=journal+console
-EOF
-
-  cat >"$ROOT/etc/systemd/system/metrics-token.timer" <<'EOF'
-[Unit]
-Description=Read the metrics remote write token at boot and hourly
-
-[Timer]
-OnBootSec=30s
-OnUnitActiveSec=1h
-RandomizedDelaySec=5min
-Unit=metrics-token.service
-
-[Install]
-WantedBy=timers.target
-EOF
-
   cat >"$ROOT/etc/systemd/system/metrics-tailscaled.service" <<'EOF'
 [Unit]
-Description=Write tailscaled's user metrics for Alloy's textfile collector
+Description=Write tailscaled's user metrics for node_exporter's textfile collector
 After=tailscaled.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/tailscale metrics write /var/lib/alloy/textfile/tailscaled.prom
+ExecStart=/usr/bin/tailscale metrics write /var/lib/node_exporter/textfile/tailscaled.prom
 EOF
-
   cat >"$ROOT/etc/systemd/system/metrics-tailscaled.timer" <<'EOF'
 [Unit]
 Description=Write tailscaled's user metrics every 30 seconds
@@ -979,10 +880,9 @@ Unit=metrics-tailscaled.service
 WantedBy=timers.target
 EOF
 
-  svc_enable_now metrics-token.timer
   svc_enable_now metrics-tailscaled.timer
-  svc_enable_now alloy.service
-  log "metrics: Alloy $METRICS_ALLOY_VERSION pushes to $METRICS_URL"
+  svc_enable_now node_exporter.service
+  log "metrics: node_exporter $METRICS_NODE_EXPORTER_VERSION on $addr:$METRICS_PORT"
 }
 
 # ── SSH login lockdown — whenever ANY login path is configured ─────────
@@ -1389,6 +1289,9 @@ main() {
   fi
   if accept_routes_enabled; then
     setup_accept_routes
+  fi
+  if metrics_enabled; then
+    metrics_firewall
   fi
   fw --reload
   if accept_routes_enabled; then

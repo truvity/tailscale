@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -52,7 +53,8 @@ const (
 	TagEnvironment = "Environment"
 	TagManagedBy   = "ManagedBy"
 	// TagTailnet names the tailnet on the subnets of a fleet that runs in
-	// subnets of its own (FleetArgs.Subnets).
+	// subnets of its own (FleetArgs.Subnets), and on the routers
+	// themselves with Metrics (metrics.go).
 	TagTailnet = "Tailnet"
 	// TagValuePulumi marks resources this package manages.
 	TagValuePulumi = "pulumi"
@@ -236,10 +238,11 @@ type (
 		// advertises. Rendered only with AcceptRoutes.
 		LocalCIDRs []string
 
-		// Metrics pushes the router's own metrics, tailscaled's and the
-		// host's, to a Prometheus remote write endpoint — see metrics.go.
-		// nil, or Metrics.Enabled false (the default): the user data and
-		// the role are exactly as they were before this input existed.
+		// Metrics serves the router's own metrics, tailscaled's and the
+		// host's, to a scraper in its VPC — see metrics.go. nil, or
+		// Metrics.Enabled false (the default): the user data, tags and
+		// security group are exactly as they were before this input
+		// existed.
 		Metrics *MetricsConfig
 	}
 
@@ -315,12 +318,8 @@ type (
 		SetupScriptURL        string // where the bootstrap downloads router-setup.sh from
 		SetupScriptSHA256     string // pinned digest; a mismatch is refused, fail closed
 
-		// Metrics is rendered only when set (metrics.go): Tailnet is the
-		// series' tailnet label, MetricsCABundleLines the CA bundle's
-		// lines (nil when there is none).
-		Tailnet              string
-		Metrics              *MetricsConfig
-		MetricsCABundleLines []string
+		// Metrics is rendered only when set (metrics.go).
+		Metrics *metricsParams
 	}
 )
 
@@ -588,7 +587,7 @@ func fleetBox(config TailscaleInstanceConfig, awsProvider *aws.Provider, account
 			// library's default is a generated one).
 			SecurityGroup: config.baseName(),
 		},
-		Tags:     map[string]string{TagEnvironment: config.Environment},
+		Tags:     instanceTags(config),
 		Provider: awsProvider,
 		UserData: userData,
 		Image:    asg.ImageArgs{ID: pulumi.String(ami.Id)},
@@ -661,7 +660,7 @@ func fleetBox(config TailscaleInstanceConfig, awsProvider *aws.Provider, account
 				LaunchTemplate:  prefixed("tailscale-lt"),
 				Group:           prefixed("tailscale-asg"),
 				Hook:            prefixed("tailscale-lifecycle-hook"),
-				Ingress:         ingressRuleName(prefixed),
+				Ingress:         ingressRuleName(config, prefixed),
 				Egress:          func(int, int) string { return prefixed("tailscale-sg-egress-all") },
 			},
 			LaunchTemplateTagTypes: []string{"instance"},
@@ -696,19 +695,37 @@ func ingressRules(config TailscaleInstanceConfig) []asg.Rule {
 		})
 	}
 
+	if m := config.metricsIngressRule(); m != nil {
+		rules = append(rules, *m)
+	}
+
 	return rules
 }
 
 // ingressRuleName keeps the WireGuard rule's name, the first, as it always
-// was, and names the accepted-routes rule after it.
-func ingressRuleName(prefixed func(string) string) func(int, int) string {
-	return func(i, _ int) string {
-		if i == 0 {
-			return prefixed("tailscale-sg-ingress-wireguard")
-		}
-
-		return prefixed("tailscale-sg-ingress-accepted-routes")
+// was, and names the accepted-routes and metrics rules after it, by what
+// they are rather than where they fall in the list.
+func ingressRuleName(config TailscaleInstanceConfig, prefixed func(string) string) func(int, int) string {
+	names := []string{prefixed("tailscale-sg-ingress-wireguard")}
+	if len(config.AcceptRoutes) > 0 {
+		names = append(names, prefixed("tailscale-sg-ingress-accepted-routes"))
 	}
+
+	if config.metricsOn() {
+		names = append(names, prefixed("tailscale-sg-ingress-metrics"))
+	}
+
+	return func(i, _ int) string { return names[i] }
+}
+
+// instanceTags are the tags the launch template puts on each router: its
+// environment, and with Metrics the tags a scraper's discovery reads
+// (metrics.go).
+func instanceTags(config TailscaleInstanceConfig) map[string]string {
+	tags := map[string]string{TagEnvironment: config.Environment}
+	maps.Copy(tags, config.metricsTags())
+
+	return tags
 }
 
 // subnetRefreshTriggers are the group's extra instance refresh triggers: a
@@ -828,23 +845,14 @@ func rolePolicies(config TailscaleInstanceConfig, accountID string) ([]asg.Inlin
 		policies = append(policies, *accept)
 	}
 
-	metrics, err := metricsPolicy(config, accountID)
-	if err != nil {
-		return nil, err
-	}
-
-	if metrics != nil {
-		policies = append(policies, *metrics)
-	}
-
 	// No AmazonSSMManagedInstanceCore: it grants ssm:GetParameter(s) on
 	// every parameter in the account (which, with kms-decrypt-ssm above,
 	// reads every default-key SecureString) and routers run no Session
 	// Manager shell. Break-glass is replacing the instance; diagnosis is
 	// the serial console output (docs/safety.md, "Routers: access,
 	// diagnosis and break-glass"). A fourth, accept-routes, comes only with
-	// AcceptRoutes (acceptroutes.go), and metrics-token only with Metrics
-	// (metrics.go).
+	// AcceptRoutes (acceptroutes.go). Metrics (metrics.go) adds no
+	// permission.
 	return policies, nil
 }
 
@@ -872,9 +880,7 @@ func buildTailscaleUserData(config TailscaleInstanceConfig) string {
 		AcceptRoutes:              strings.Join(config.AcceptRoutes, ","),
 		RouteTableIDs:             strings.Join(config.RouteTableIDs, ","),
 		LocalCIDRs:                strings.Join(config.LocalCIDRs, ","),
-		Tailnet:                   config.Tailnet,
 		Metrics:                   config.metricsParams(),
-		MetricsCABundleLines:      config.metricsCABundleLines(),
 		SetupScriptURL:            RouterSetupURL(config.RouterSetupVersion),
 		SetupScriptSHA256:         RouterSetupSHA256(),
 	}); err != nil {

@@ -1,17 +1,16 @@
 package awsrouter
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
-	"regexp"
+	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/truvity/asg"
 )
 
-// Metrics: the router's own view of itself, pushed into a metrics store.
+// Metrics: the router's own view of itself, served for a scraper in its VPC.
 //
 // A control-plane view (the Tailscale API: is the device online, are its
 // routes approved, when does its key expire) sees a router from outside.
@@ -20,84 +19,85 @@ import (
 // traffic, and the instance's CPU, memory and disk. With Metrics set,
 // router-setup.sh's setup_metrics (see that file):
 //
-//   - downloads the pinned Grafana Alloy release for arm64, verifies the
-//     archive against AlloySHA256 before using it (fail closed: no
-//     metrics, the router itself is unaffected), and runs it as its own
-//     system user under systemd, its UI on 127.0.0.1 only, with a Go
-//     memory limit and a systemd memory cap;
+//   - downloads the pinned Prometheus node_exporter release for arm64,
+//     verifies the archive against NodeExporterSHA256 before using it
+//     (fail closed: no metrics, the router itself is unaffected), and runs
+//     it as its own system user under systemd, hardened, with a memory cap;
+//   - listens on the instance's private VPC address and MetricsPort only,
+//     never on tailscale0, and the firewall admits that port from
+//     SourceCIDRs alone;
 //   - writes tailscaled's user metrics (`tailscale metrics write`) into
-//     a textfile directory every 30 seconds, which Alloy's built-in node
-//     exporter reads beside the host's own metrics. tailscaled's debug
-//     listener stays off: it also serves pprof and peer details;
-//   - reads the write token from the SSM parameter TokenSSMPath with the
-//     router's role into a file only Alloy can read, at boot and hourly,
-//     so a rotated token needs no new router;
-//   - pushes by Prometheus remote write to URL, with the token as a bearer
-//     and, when CABundle is set, that CA as the only trust. Alloy's
-//     write-ahead log holds the samples while the endpoint is down.
+//     node_exporter's textfile directory every 30 seconds. tailscaled's
+//     debug listener stays off: it also serves pprof and peer details.
 //
-// Every series carries the labels tailnet, hostname (the device's name on
-// the tailnet, so it joins a control-plane view of the same device),
-// instance_id and availability_zone. Nothing listens for it: the router
-// opens no port, and the security group is unchanged.
+// The router holds no credential and pushes nothing: a scraper in
+// SourceCIDRs (a cluster's metrics agent) finds the routers by EC2
+// discovery, on the instance tags TagTailnet ("Tailnet", the same key a
+// fleet's own subnets carry) and TagMetricsPort, and scrapes
+// them. The router's name on the tailnet is its AWS-assigned one, so the
+// first label of the instance's private DNS name joins a control-plane view
+// of the same device.
 //
 // nil Metrics, or Metrics.Enabled false (the default): none of the above
-// runs, the role gains nothing and the user data renders exactly as it
-// did before this input existed.
+// runs, the security group, tags and role are unchanged and the user data
+// renders exactly as it did before this input existed.
 
-// MetricsConfig configures the router's metrics push. A caller can fill in
-// every field ahead of a rollout and flip Enabled later.
+// MetricsConfig configures the router's metrics endpoint. A caller can fill
+// in every field ahead of a rollout and flip Enabled later.
 type MetricsConfig struct {
 	Enabled bool
 
-	// AlloyVersion is the Grafana Alloy release, "X.Y.Z" with no leading
-	// "v". The router downloads
-	// https://github.com/grafana/alloy/releases/download/vX.Y.Z/alloy-linux-arm64.zip.
-	AlloyVersion string
-	// AlloySHA256 is that archive's sha256, lowercase hex, as the
-	// release's SHA256SUMS lists it.
-	AlloySHA256 string
+	// NodeExporterVersion is the Prometheus node_exporter release, "X.Y.Z"
+	// with no leading "v". The router downloads
+	// https://github.com/prometheus/node_exporter/releases/download/vX.Y.Z/node_exporter-X.Y.Z.linux-arm64.tar.gz.
+	NodeExporterVersion string
+	// NodeExporterSHA256 is that archive's sha256, lowercase hex, as the
+	// release's sha256sums.txt lists it.
+	NodeExporterSHA256 string
 
-	// URL is the Prometheus remote write endpoint, https.
-	URL string
-	// TokenSSMPath is the SecureString parameter, in the fleet's own
-	// account and region, that holds the bearer token for URL.
-	TokenSSMPath string
-	// TokenKMSKeyAlias is the alias of the KMS key the parameter is
-	// encrypted with, without "alias/" (e.g. "internal/data"). The role
-	// may decrypt with that key only. Empty means "aws/ssm".
-	TokenKMSKeyAlias string
+	// Port is the TCP port node_exporter listens on. 0 means
+	// DefaultMetricsPort.
+	Port int
 
-	// CABundle is the PEM bundle the endpoint's certificate chains to,
-	// when it is not a public CA. Empty: the system's trust store.
-	CABundle string
+	// SourceCIDRs are the IPv4 ranges that may scrape the router: the
+	// security group and the router's firewall admit Port from them alone.
+	// At least one; never 0.0.0.0/0.
+	SourceCIDRs []string
 }
 
 const (
-	// alloyArchive is the release asset a router downloads: routers are
-	// always arm64 (router.go's image lookup).
-	alloyArchive = "alloy-linux-" + hostCertArch + ".zip"
-	// metricsPolicyName is the role's inline policy with Metrics.
-	metricsPolicyName = "metrics-token"
+	// DefaultMetricsPort is node_exporter's own default port.
+	DefaultMetricsPort = 9100
+
+	// TagMetricsPort is the instance tag that carries MetricsConfig.Port,
+	// set only with Metrics: a scraper's EC2 discovery selects the routers
+	// to scrape by it and reads the port from it.
+	TagMetricsPort = "TailscaleMetricsPort"
 )
 
-// AlloyURL is where a router downloads Alloy version from.
-func AlloyURL(version string) string {
-	return fmt.Sprintf("https://github.com/grafana/alloy/releases/download/v%s/%s", version, alloyArchive)
+// NodeExporterArchive is the release asset a router downloads for version:
+// routers are always arm64 (router.go's image lookup).
+func NodeExporterArchive(version string) string {
+	return fmt.Sprintf("node_exporter-%s.linux-%s.tar.gz", version, hostCertArch)
 }
 
-var (
-	// ssmParameterPathPattern is an absolute SSM parameter name: it lands
-	// in the user data, a shell variable and a policy ARN, so nothing but
-	// path characters.
-	ssmParameterPathPattern = regexp.MustCompile(`^(/[A-Za-z0-9_.-]+)+$`)
-	// kmsAliasPattern is a KMS alias name without its "alias/" prefix.
-	kmsAliasPattern = regexp.MustCompile(`^[A-Za-z0-9/_-]+$`)
-)
+// NodeExporterURL is where a router downloads node_exporter version from.
+func NodeExporterURL(version string) string {
+	return fmt.Sprintf("https://github.com/prometheus/node_exporter/releases/download/v%s/%s", version, NodeExporterArchive(version))
+}
 
-// metricsOn reports whether the metrics push is configured and enabled.
+// metricsOn reports whether the metrics endpoint is configured and enabled.
 func (c TailscaleInstanceConfig) metricsOn() bool {
 	return c.Metrics != nil && c.Metrics.Enabled
+}
+
+// port is Port with its default applied.
+func (m MetricsConfig) port() int {
+	if m.Port == 0 {
+		return DefaultMetricsPort
+	}
+
+	return m.Port
 }
 
 // validateMetrics reports the first error in the Metrics input. nil, or
@@ -109,101 +109,86 @@ func (c TailscaleInstanceConfig) validateMetrics() error {
 
 	m := c.Metrics
 
-	if !routerSetupVersionPattern.MatchString(m.AlloyVersion) {
-		return fmt.Errorf("awsrouter: Metrics.AlloyVersion %q is not X.Y.Z", m.AlloyVersion)
+	if !routerSetupVersionPattern.MatchString(m.NodeExporterVersion) {
+		return fmt.Errorf("awsrouter: Metrics.NodeExporterVersion %q is not X.Y.Z", m.NodeExporterVersion)
 	}
 
-	if !sha256HexPattern.MatchString(m.AlloySHA256) {
-		return errors.New("awsrouter: Metrics.AlloySHA256 is not a 64-character lowercase-hex sha256 digest")
+	if !sha256HexPattern.MatchString(m.NodeExporterSHA256) {
+		return errors.New("awsrouter: Metrics.NodeExporterSHA256 is not a 64-character lowercase-hex sha256 digest")
 	}
 
-	u, err := url.Parse(m.URL)
-	if err != nil || u.Scheme != "https" || u.Host == "" || strings.ContainsAny(m.URL, "\"'`$\\ ") {
-		return fmt.Errorf("awsrouter: Metrics.URL %q is not a plain https URL", m.URL)
+	if p := m.port(); p < 1024 || p > 65535 || p == wireGuardPort {
+		return fmt.Errorf("awsrouter: Metrics.Port %d is not an unprivileged TCP port other than WireGuard's", p)
 	}
 
-	if !ssmParameterPathPattern.MatchString(m.TokenSSMPath) {
-		return fmt.Errorf("awsrouter: Metrics.TokenSSMPath %q is not an absolute SSM parameter name", m.TokenSSMPath)
+	if len(m.SourceCIDRs) == 0 {
+		return errors.New("awsrouter: Metrics.SourceCIDRs is empty: name the ranges that may scrape the router")
 	}
 
-	if m.TokenKMSKeyAlias != "" && (!kmsAliasPattern.MatchString(m.TokenKMSKeyAlias) || strings.HasPrefix(m.TokenKMSKeyAlias, "alias/")) {
-		return fmt.Errorf("awsrouter: Metrics.TokenKMSKeyAlias %q is not a KMS alias name without \"alias/\"", m.TokenKMSKeyAlias)
-	}
+	for _, s := range m.SourceCIDRs {
+		p, err := netip.ParsePrefix(s)
+		if err != nil || !p.Addr().Is4() || p != p.Masked() {
+			return fmt.Errorf("awsrouter: Metrics.SourceCIDRs entry %q is not an IPv4 network in CIDR form", s)
+		}
 
-	if m.CABundle != "" && !strings.Contains(m.CABundle, "-----BEGIN CERTIFICATE-----") {
-		return errors.New("awsrouter: Metrics.CABundle is not a PEM certificate bundle")
+		if p.Bits() == 0 {
+			return fmt.Errorf("awsrouter: Metrics.SourceCIDRs entry %q opens the port to everyone", s)
+		}
 	}
 
 	return nil
 }
 
+// metricsParams is the template's view of the Metrics input.
+type metricsParams struct {
+	NodeExporterVersion string
+	NodeExporterSHA256  string
+	Port                int
+	SourceCIDRs         string // comma-separated
+}
+
 // metricsParams returns the template's view of the Metrics input, or nil
 // when it is off. Call validateMetrics first.
-func (c TailscaleInstanceConfig) metricsParams() *MetricsConfig {
+func (c TailscaleInstanceConfig) metricsParams() *metricsParams {
 	if !c.metricsOn() {
 		return nil
 	}
 
-	return c.Metrics
+	return &metricsParams{
+		NodeExporterVersion: c.Metrics.NodeExporterVersion,
+		NodeExporterSHA256:  c.Metrics.NodeExporterSHA256,
+		Port:                c.Metrics.port(),
+		SourceCIDRs:         strings.Join(c.Metrics.SourceCIDRs, ","),
+	}
 }
 
-// metricsCABundleLines is Metrics.CABundle split into lines for the
-// template, or nil when there is none.
-func (c TailscaleInstanceConfig) metricsCABundleLines() []string {
-	if !c.metricsOn() || strings.TrimSpace(c.Metrics.CABundle) == "" {
+// metricsTags are the instance tags a scraper's discovery reads, or nil
+// without Metrics.
+func (c TailscaleInstanceConfig) metricsTags() map[string]string {
+	if !c.metricsOn() {
 		return nil
 	}
 
-	return strings.Split(strings.TrimSpace(c.Metrics.CABundle), "\n")
+	return map[string]string{
+		TagTailnet:     c.Tailnet,
+		TagMetricsPort: fmt.Sprint(c.Metrics.port()),
+	}
 }
 
-// tokenKMSKeyAlias is TokenKMSKeyAlias with its default applied.
-func (m MetricsConfig) tokenKMSKeyAlias() string {
-	if m.TokenKMSKeyAlias == "" {
-		return "aws/ssm"
+// metricsIngressRule is the security group's rule for the metrics port, or
+// nil without Metrics.
+func (c TailscaleInstanceConfig) metricsIngressRule() *asg.Rule {
+	if !c.metricsOn() {
+		return nil
 	}
 
-	return m.TokenKMSKeyAlias
-}
+	p := c.Metrics.port()
 
-// metricsPolicy is the router role's metrics-token inline policy, or nil
-// without Metrics: read the one token parameter, and decrypt it with its key
-// alone.
-func metricsPolicy(config TailscaleInstanceConfig, accountID string) (*asg.InlinePolicy, error) {
-	if !config.metricsOn() {
-		return nil, nil
+	return &asg.Rule{
+		Description: "Router metrics (node_exporter) for the scraper",
+		Protocol:    "tcp",
+		FromPort:    p,
+		ToPort:      p,
+		CIDRs:       slices.Clone(c.Metrics.SourceCIDRs),
 	}
-
-	b, err := json.Marshal(map[string]any{
-		iamKeyVersion: iamVersion,
-		iamStatement: []map[string]any{
-			{
-				"Sid":       "ReadMetricsToken",
-				iamEffect:   iamAllow,
-				iamAction:   []string{"ssm:GetParameter"},
-				iamResource: fmt.Sprintf("arn:aws:ssm:%s:%s:parameter%s", config.Region, accountID, config.Metrics.TokenSSMPath),
-			},
-			{
-				"Sid":       "DecryptMetricsToken",
-				iamEffect:   iamAllow,
-				iamAction:   []string{"kms:Decrypt"},
-				iamResource: fmt.Sprintf("arn:aws:kms:%s:%s:key/*", config.Region, accountID),
-				"Condition": map[string]any{
-					"ForAnyValue:StringEquals": map[string]any{
-						"kms:ResourceAliases": "alias/" + config.Metrics.tokenKMSKeyAlias(),
-					},
-				},
-			},
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("marshal the metrics-token policy: %w", err)
-	}
-
-	policy := string(b)
-
-	return &asg.InlinePolicy{
-		Name:   metricsPolicyName,
-		Policy: func(asg.PolicyContext) (string, error) { return policy, nil },
-	}, nil
 }

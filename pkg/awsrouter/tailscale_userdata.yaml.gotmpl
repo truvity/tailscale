@@ -58,10 +58,6 @@ packages:
   # router-setup.sh's opkssh install: checkmodule/semodule_package.
   - checkpolicy
 {{- end }}
-{{- if .Metrics }}
-  # router-setup.sh's metrics install: Alloy ships as a zip.
-  - unzip
-{{- end }}
 
 # ── Boot-time recovery hook ──────────────────────────────────────────
 # bootcmd runs EVERY boot (before write_files on the first boot, where it
@@ -109,11 +105,10 @@ write_files:
 {{- end }}
 {{- if .Metrics }}
       METRICS="true"
-      TAILNET="{{ .Tailnet }}"
-      METRICS_ALLOY_VERSION="{{ .Metrics.AlloyVersion }}"
-      METRICS_ALLOY_SHA256="{{ .Metrics.AlloySHA256 }}"
-      METRICS_URL="{{ .Metrics.URL }}"
-      METRICS_TOKEN_SSM_PATH="{{ .Metrics.TokenSSMPath }}"
+      METRICS_NODE_EXPORTER_VERSION="{{ .Metrics.NodeExporterVersion }}"
+      METRICS_NODE_EXPORTER_SHA256="{{ .Metrics.NodeExporterSHA256 }}"
+      METRICS_PORT="{{ .Metrics.Port }}"
+      METRICS_SOURCE_CIDRS="{{ .Metrics.SourceCIDRs }}"
 {{- end }}
 {{- if .HostCert }}
       HOST_CERT_ARTIFACT_VERSION="{{ .HostCert.ArtifactVersion }}"
@@ -178,18 +173,6 @@ write_files:
     permissions: "0644"
     content: |
 {{- range .HostCertCABundleLines }}
-      {{ . }}
-{{- end }}
-{{- end }}
-{{- if .MetricsCABundleLines }}
-
-  # metrics.go: the remote write endpoint's CA bundle, staged for
-  # router-setup.sh to give Alloy as its only trust. Absent when
-  # Metrics.CABundle is empty (the system's trust store).
-  - path: /etc/tailscale-router/metrics-ca.pem
-    permissions: "0644"
-    content: |
-{{- range .MetricsCABundleLines }}
       {{ . }}
 {{- end }}
 {{- end }}
