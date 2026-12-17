@@ -547,7 +547,7 @@ func TestAcceptRoutesAdmitTheFleetsOwnSpaceToTheRouter(t *testing.T) {
 	assert.Equal(t, []string{"10.0.0.0/16", "10.9.0.0/24"}, rules[1].CIDRs)
 	assert.False(t, rules[1].World)
 
-	name := ingressRuleName(func(s string) string { return "p-" + s })
+	name := ingressRuleName(cfg, func(s string) string { return "p-" + s })
 	assert.Equal(t, "p-tailscale-sg-ingress-wireguard", name(0, 0), "the WireGuard rule keeps its name")
 	assert.Equal(t, "p-tailscale-sg-ingress-accepted-routes", name(1, 0))
 }

@@ -112,8 +112,8 @@ type (
 		// no EC2 action, as before.
 		AcceptRoutes []string
 
-		// Metrics pushes each router's own metrics to a Prometheus remote
-		// write endpoint (see MetricsConfig). nil is off.
+		// Metrics serves each router's own metrics to a scraper in its VPC
+		// (see MetricsConfig). nil is off.
 		Metrics *MetricsConfig
 
 		Network NetworkTags

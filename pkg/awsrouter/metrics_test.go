@@ -1,7 +1,6 @@
 package awsrouter
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -13,13 +12,10 @@ import (
 func metricsConfig() TailscaleInstanceConfig {
 	c := exampleConfig()
 	c.Metrics = &MetricsConfig{
-		Enabled:          true,
-		AlloyVersion:     "1.23.0",
-		AlloySHA256:      strings.Repeat("b", 64),
-		URL:              "https://metrics.example.internal/api/v1/write",
-		TokenSSMPath:     "/example/metrics/token",
-		TokenKMSKeyAlias: "example/data",
-		CABundle:         testCABundlePEM,
+		Enabled:             true,
+		NodeExporterVersion: "1.13.1",
+		NodeExporterSHA256:  strings.Repeat("b", 64),
+		SourceCIDRs:         []string{"10.0.0.0/16", "10.1.0.0/16"},
 	}
 
 	return c
@@ -35,14 +31,17 @@ func TestValidateMetrics(t *testing.T) {
 	require.NoError(t, metricsConfig().validateMetrics())
 
 	for name, edit := range map[string]func(*MetricsConfig){
-		"version":       func(m *MetricsConfig) { m.AlloyVersion = "v1.23.0" },
-		"sha256":        func(m *MetricsConfig) { m.AlloySHA256 = strings.Repeat("B", 64) },
-		"http url":      func(m *MetricsConfig) { m.URL = "http://metrics.example.internal/api/v1/write" },
-		"quoted url":    func(m *MetricsConfig) { m.URL = `https://metrics.example.internal/"x` },
-		"relative path": func(m *MetricsConfig) { m.TokenSSMPath = "example/metrics/token" },
-		"path with $":   func(m *MetricsConfig) { m.TokenSSMPath = "/example/$x" },
-		"alias prefix":  func(m *MetricsConfig) { m.TokenKMSKeyAlias = "alias/example/data" },
-		"ca bundle":     func(m *MetricsConfig) { m.CABundle = "not a certificate" },
+		"version":           func(m *MetricsConfig) { m.NodeExporterVersion = "v1.13.1" },
+		"sha256":            func(m *MetricsConfig) { m.NodeExporterSHA256 = strings.Repeat("B", 64) },
+		"privileged port":   func(m *MetricsConfig) { m.Port = 80 },
+		"wireguard port":    func(m *MetricsConfig) { m.Port = wireGuardPort },
+		"port too high":     func(m *MetricsConfig) { m.Port = 70000 },
+		"no sources":        func(m *MetricsConfig) { m.SourceCIDRs = nil },
+		"everyone":          func(m *MetricsConfig) { m.SourceCIDRs = []string{"0.0.0.0/0"} },
+		"not a cidr":        func(m *MetricsConfig) { m.SourceCIDRs = []string{"10.0.0.1"} },
+		"host bits set":     func(m *MetricsConfig) { m.SourceCIDRs = []string{"10.0.0.1/16"} },
+		"ipv6":              func(m *MetricsConfig) { m.SourceCIDRs = []string{"fd00::/8"} },
+		"shell in the list": func(m *MetricsConfig) { m.SourceCIDRs = []string{"10.0.0.0/16 $(x)"} },
 	} {
 		c := metricsConfig()
 		edit(c.Metrics)
@@ -56,7 +55,6 @@ func TestUserDataDefaultHasNoMetrics(t *testing.T) {
 	files, _ := writeFiles(t, buildTailscaleUserData(exampleConfig()))
 
 	assert.NotContains(t, files["/etc/tailscale-router/router.env"], "METRICS")
-	assert.NotContains(t, files, "/etc/tailscale-router/metrics-ca.pem")
 
 	disabled := metricsConfig()
 	disabled.Metrics.Enabled = false
@@ -67,67 +65,63 @@ func TestUserDataMetricsStagesConfig(t *testing.T) {
 	c := metricsConfig()
 	require.NoError(t, c.validateMetrics())
 
-	userData := buildTailscaleUserData(c)
-	files, _ := writeFiles(t, userData)
+	files, _ := writeFiles(t, buildTailscaleUserData(c))
 
 	env := files["/etc/tailscale-router/router.env"]
 	for _, want := range []string{
 		`METRICS="true"`,
-		`TAILNET="acme"`,
-		`METRICS_ALLOY_VERSION="1.23.0"`,
-		`METRICS_ALLOY_SHA256="` + strings.Repeat("b", 64) + `"`,
-		`METRICS_URL="https://metrics.example.internal/api/v1/write"`,
-		`METRICS_TOKEN_SSM_PATH="/example/metrics/token"`,
+		`METRICS_NODE_EXPORTER_VERSION="1.13.1"`,
+		`METRICS_NODE_EXPORTER_SHA256="` + strings.Repeat("b", 64) + `"`,
+		`METRICS_PORT="9100"`,
+		`METRICS_SOURCE_CIDRS="10.0.0.0/16,10.1.0.0/16"`,
 	} {
 		assert.Contains(t, env, want)
 	}
-
-	assert.Equal(t, testCABundlePEM, files["/etc/tailscale-router/metrics-ca.pem"])
-	assert.Contains(t, userData, "  - unzip\n")
 }
 
-func TestMetricsPolicy(t *testing.T) {
-	none, err := metricsPolicy(exampleConfig(), "acct")
-	require.NoError(t, err)
-	assert.Nil(t, none)
+func TestMetricsIngressRule(t *testing.T) {
+	assert.Len(t, ingressRules(exampleConfig()), 1, "the WireGuard rule alone without Metrics")
 
-	p, err := metricsPolicy(metricsConfig(), "acct")
-	require.NoError(t, err)
-	require.NotNil(t, p)
-	assert.Equal(t, "metrics-token", p.Name)
-
-	doc, err := p.Policy(asg.PolicyContext{})
-	require.NoError(t, err)
-
-	var got struct {
-		Statement []struct {
-			Action    []string
-			Resource  string
-			Condition map[string]map[string]string
-		}
-	}
-	require.NoError(t, json.Unmarshal([]byte(doc), &got))
-	require.Len(t, got.Statement, 2)
-
-	assert.Equal(t, []string{"ssm:GetParameter"}, got.Statement[0].Action)
-	assert.Equal(t, "arn:aws:ssm:eu-west-1:acct:parameter/example/metrics/token", got.Statement[0].Resource)
-
-	assert.Equal(t, []string{"kms:Decrypt"}, got.Statement[1].Action)
-	assert.Equal(t, "alias/example/data", got.Statement[1].Condition["ForAnyValue:StringEquals"]["kms:ResourceAliases"])
-}
-
-func TestMetricsPolicyDefaultKey(t *testing.T) {
 	c := metricsConfig()
-	c.Metrics.TokenKMSKeyAlias = ""
+	c.Metrics.Port = 9200
 
-	p, err := metricsPolicy(c, "acct")
-	require.NoError(t, err)
+	rules := ingressRules(c)
+	require.Len(t, rules, 2)
+	assert.Equal(t, asg.Rule{
+		Description: "Router metrics (node_exporter) for the scraper",
+		Protocol:    "tcp",
+		FromPort:    9200,
+		ToPort:      9200,
+		CIDRs:       []string{"10.0.0.0/16", "10.1.0.0/16"},
+	}, rules[1])
+	assert.False(t, rules[1].World)
 
-	doc, err := p.Policy(asg.PolicyContext{})
-	require.NoError(t, err)
-	assert.Contains(t, doc, `"alias/aws/ssm"`)
+	name := ingressRuleName(c, func(s string) string { return "p-" + s })
+	assert.Equal(t, "p-tailscale-sg-ingress-wireguard", name(0, 0))
+	assert.Equal(t, "p-tailscale-sg-ingress-metrics", name(1, 0))
+
+	c.AcceptRoutes = []string{"172.16.0.0/16"}
+	c.LocalCIDRs = []string{"10.0.0.0/16"}
+	require.Len(t, ingressRules(c), 3)
+
+	name = ingressRuleName(c, func(s string) string { return "p-" + s })
+	assert.Equal(t, "p-tailscale-sg-ingress-accepted-routes", name(1, 0))
+	assert.Equal(t, "p-tailscale-sg-ingress-metrics", name(2, 0))
 }
 
-func TestAlloyURL(t *testing.T) {
-	assert.Equal(t, "https://github.com/grafana/alloy/releases/download/v1.23.0/alloy-linux-arm64.zip", AlloyURL("1.23.0"))
+func TestMetricsInstanceTags(t *testing.T) {
+	assert.Equal(t, map[string]string{TagEnvironment: "example"}, instanceTags(exampleConfig()))
+
+	c := metricsConfig()
+	assert.Equal(t, map[string]string{
+		TagEnvironment: "example",
+		TagTailnet:     "acme",
+		TagMetricsPort: "9100",
+	}, instanceTags(c))
+}
+
+func TestNodeExporterURL(t *testing.T) {
+	assert.Equal(t,
+		"https://github.com/prometheus/node_exporter/releases/download/v1.13.1/node_exporter-1.13.1.linux-arm64.tar.gz",
+		NodeExporterURL("1.13.1"))
 }
