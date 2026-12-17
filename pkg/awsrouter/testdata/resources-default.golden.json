@@ -112,7 +112,7 @@
         "Name": "example-tailscale-acme"
       },
       "updateDefaultVersion": true,
-      "userData": "sha256:4e6787cd5d056dceedeaa6ff53bdac8b44b5e6d38f3d7ec190423b00636801f5"
+      "userData": "sha256:235d1eac2536d8a53d704ec1eda68b8e7e3a1279d1f74fcdf409f3e7d2e57da3"
     },
     "name": "tailscale-lt",
     "parent": "pulumi:pulumi:Stack::p-s",
