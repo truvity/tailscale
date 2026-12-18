@@ -5,6 +5,10 @@ heading here is a patch cut automatically for dependency bumps alone; its
 GitHub Release lists them. The chart and the Go module are released
 together at every version.
 
+## v1.39.1
+
+- Dependency updates.
+
 ## v1.39.0
 
 - **`pkg/awsrouter`: a router's metrics are scraped, not pushed (breaking for `MetricsConfig`, which no one has turned on).** v1.38.0's push is removed: Grafana Alloy, the remote write URL, the token parameter, the `metrics-token` policy and the CA bundle. `MetricsConfig` now takes a pinned Prometheus node_exporter release and its sha256, a `Port` (9100 by default) and the `SourceCIDRs` that may scrape. With `Enabled: true`, `router-setup.sh` installs node_exporter, listening on the instance's private VPC address alone, and writes tailscaled's user metrics (`tailscale metrics write`) into its textfile directory every 30 seconds. The security group and the router's firewall admit the port from `SourceCIDRs` alone. The launch template tags each router with `Tailnet` and `TailscaleMetricsPort`, which a scraper's EC2 discovery reads. The router holds no credential, and the role gains nothing. Off (the default), the user data, tags, security group and role are unchanged. Turning it on changes the user data, so the next apply replaces the routers by instance refresh. Only `router-setup.sh` changes for a fleet without `Metrics`: a consumer bumps `RouterSetupVersion` to this release. See `docs/reference.md`, "MetricsConfig".
