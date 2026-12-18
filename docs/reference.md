@@ -193,7 +193,8 @@ For the model in the [README](../README.md#install-and-a-worked-example):
 
 - `tagOwners`: the manager tag owned by `autogroup:admin`, every network
   router tag and every member cluster's router tag owned by the manager tag,
-  plus `ExtraTagOwners`.
+  plus `ExtraTagOwners`. An `ExtraTagOwners` entry for a router tag adds its
+  owners after the manager tag, each once.
 - `acls`, in this order: per member cluster, `VPCGroups` → `<VPCCIDR>:*` and
   `InClusterGroups` → `<ServiceCIDR>:*`; per network, every `VPCGroups` of any
   cluster on it (members and non-members, deduplicated) → `tag:<router>:*`;

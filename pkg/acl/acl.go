@@ -259,7 +259,9 @@ type (
 		// ManagerTag owns every router tag. Default: DefaultManagerTag.
 		ManagerTag string `json:"managerTag,omitempty" yaml:"managerTag,omitempty"`
 		// ExtraTagOwners are additional tagOwners entries rendered
-		// verbatim (tag names without the "tag:" prefix).
+		// verbatim (tag names without the "tag:" prefix). An entry for a
+		// router tag adds owners after the manager tag, which always
+		// stays its first owner.
 		ExtraTagOwners map[string][]string `json:"extraTagOwners,omitempty" yaml:"extraTagOwners,omitempty"`
 		// Networks with tailnet routers.
 		Networks []Network `json:"networks" yaml:"networks"`
@@ -686,9 +688,10 @@ func tagOwners(manager string, extra map[string][]string, networks []Network, cl
 
 	// Every router tag is owned by the manager tag: that hierarchy is
 	// what lets the manager-scoped OAuth credential mint keys carrying
-	// individual router tags.
+	// individual router tags. An extra entry for a router tag adds
+	// owners after it, so a narrower credential can own that tag alone.
 	for _, n := range networks {
-		owners["tag:"+n.RouterTag] = []string{"tag:" + manager}
+		owners["tag:"+n.RouterTag] = routerTagOwners(manager, extra[n.RouterTag])
 	}
 
 	for i := range clusters {
@@ -696,7 +699,26 @@ func tagOwners(manager string, extra map[string][]string, networks []Network, cl
 			continue
 		}
 
-		owners["tag:"+clusters[i].routerTag()] = []string{"tag:" + manager}
+		tag := clusters[i].routerTag()
+		owners["tag:"+tag] = routerTagOwners(manager, extra[tag])
+	}
+
+	return owners
+}
+
+// routerTagOwners is the manager tag, then the extra owners in their
+// order, each once.
+func routerTagOwners(manager string, extra []string) []string {
+	owners := []string{"tag:" + manager}
+	seen := map[string]bool{owners[0]: true}
+
+	for _, o := range extra {
+		if seen[o] {
+			continue
+		}
+
+		seen[o] = true
+		owners = append(owners, o)
 	}
 
 	return owners
