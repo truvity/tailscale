@@ -76,6 +76,22 @@ func TestTagOwnershipHierarchy(t *testing.T) {
 	assert.NotContains(t, doc.TagOwners, "tag:k8s-partner-router")
 }
 
+func TestExtraTagOwnersAddToARouterTag(t *testing.T) {
+	p := examplePolicy()
+	p.ExtraTagOwners["prod-router"] = []string{"tag:fleet-admin", "tag:infra-manager", "tag:fleet-admin"}
+	p.ExtraTagOwners["k8s-devel-router"] = []string{"tag:fleet-admin"}
+	p.ExtraTagOwners["fleet-admin"] = []string{"tag:infra-manager"}
+
+	_, doc := build(t, p)
+
+	// The manager tag stays first; the extra owners follow, each once.
+	assert.Equal(t, []string{"tag:infra-manager", "tag:fleet-admin"}, doc.TagOwners["tag:prod-router"])
+	assert.Equal(t, []string{"tag:infra-manager", "tag:fleet-admin"}, doc.TagOwners["tag:k8s-devel-router"])
+	assert.Equal(t, []string{"tag:infra-manager"}, doc.TagOwners["tag:fleet-admin"])
+	// A router tag with no extra entry keeps the manager tag alone.
+	assert.Equal(t, []string{"tag:infra-manager"}, doc.TagOwners["tag:devel-router"])
+}
+
 func TestPerEnvironmentIsolation(t *testing.T) {
 	_, doc := build(t, examplePolicy())
 
