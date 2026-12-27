@@ -55,8 +55,12 @@ spec:
               value: "file:/secrets/{{ .Values.secretKey }}"
             - name: TS_EXTRA_ARGS
               value: "--advertise-routes={{ .Values.advertiseRoutes }} --accept-dns=false --hostname={{ .Values.hostname }}{{ with .Values.extraArgs }} {{ . }}{{ end }}"
+            # Empty on purpose: containerboot then starts tailscaled with
+            # --state=mem:, which registers an ephemeral node and logs it out
+            # when tailscaled is stopped, so a replaced pod does not stay in
+            # the device list as offline.
             - name: TS_STATE_DIR
-              value: /tmp/tailscale-state
+              value: ""
             # Empty on purpose: no Secret write-back, so the pod needs no
             # RBAC and every replica is a fresh, ephemeral node.
             - name: TS_KUBE_SECRET
