@@ -113,6 +113,19 @@ pod needs no RBAC and two replicas never fight over one identity. The cost is
 that every restart is a new node, which is why the policy must auto-approve
 every route the router advertises (below).
 
+State is held in memory, so a `tailscaled` that is asked to stop (a rollout, a
+drain, a deletion) logs its node out, and the node leaves the device list at
+once. A router that crashes, is killed or loses its host runs nothing on its
+way out: it stays listed offline until Tailscale removes it, which is what an
+alert on offline routers should catch. This includes a container restarted in
+the same pod after a crash, such as an out-of-memory kill: it joins as a new
+node, and the old one stays listed offline for a while.
+
+There is no `preStop` hook running `tailscale logout` instead. The image's
+entry point exits as soon as the node leaves the running state, which happens
+before the logout request reaches the control plane, so the request could be
+cut off.
+
 ### pkg/acl: every advertised route auto-approved for its router's tag
 
 Kubernetes routers join with ephemeral keys, so each re-registration is a new

@@ -12,10 +12,12 @@ A subnet router: one Deployment and, optionally, its ServiceAccount, both
 named from the values below and placed in the release namespace. Userspace
 networking (`TS_USERSPACE=true`): no `NET_ADMIN`, no tun device, works on any
 CNI; traffic for the advertised routes is proxied by the process. Each
-replica is its own ephemeral tailnet node: state lives in an `emptyDir`
-(`TS_STATE_DIR=/tmp/tailscale-state`) and nothing is written back to a
-Secret (`TS_KUBE_SECRET` is empty), so the pod needs no RBAC. `tailscale up`
-always carries `--accept-dns=false`.
+replica is its own ephemeral tailnet node: state is held in memory
+(`TS_STATE_DIR` is empty, so `tailscaled` runs with `--state=mem:`) and
+nothing is written back to a Secret (`TS_KUBE_SECRET` is empty), so the pod
+needs no RBAC. A pod that is stopped logs out and leaves the tailnet; see
+[safety.md](safety.md#tailscaled-ephemeral-replicas). `tailscale up` always
+carries `--accept-dns=false`.
 
 | Value | Default | Notes |
 |---|---|---|
