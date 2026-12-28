@@ -61,8 +61,9 @@ Tightening a default is a separate change, adopted on its own evidence.
 Moving hand-written objects or an existing Pulumi program onto these
 components is one change whose render or preview diff is empty.
 
-**The chart.** tailscaled's Deployment is `tailscaled` and its ServiceAccount
-is `serviceAccount.name`, both selecting on `app.kubernetes.io/name`. A
+**The chart.** tailscaled's Deployment is `tailscaled` (or `nameOverride`),
+selecting on `app.kubernetes.io/name` with that value, and its ServiceAccount
+is `serviceAccount.name`, or the same name when that is unset. A
 Deployment whose selector differs cannot be updated in place (a selector is
 immutable), so an existing router with other names or labels is replaced,
 not adopted: a new ephemeral node and a brief loss of its routes.

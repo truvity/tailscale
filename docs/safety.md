@@ -21,6 +21,8 @@ renders each one and fails if any of them renders.
 | an empty `secretName` | `secret-name-empty.yaml` | a pod with no auth key to join with |
 | an empty `serviceAccount.name` | `service-account-name-empty.yaml` | a ServiceAccount the API server refuses after the rest has applied |
 | a negative `replicaCount` | `replicas-negative.yaml` | a Deployment the API server refuses |
+| `image.digest` that is not `sha256:` and 64 hex | `image-digest-invalid.yaml` | an image reference the kubelet cannot pull |
+| `nameOverride` that is not a DNS label | `name-override-invalid.yaml` | object names and labels the API server refuses |
 
 ## Refused before anything is created
 

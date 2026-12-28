@@ -1,0 +1,7 @@
+# A second router in one namespace under its own name, its image pinned.
+nameOverride: tailscaled-second
+advertiseRoutes: "10.1.0.0/16"
+hostname: k8s-example-second-router
+secretName: tailscaled-second-auth-key
+image:
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

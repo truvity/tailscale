@@ -29,11 +29,13 @@ carries `--accept-dns=false`.
 | `replicaCount` | `2` | integer, `0` or more |
 | `image.repository` | `tailscale/tailscale` | |
 | `image.tag` | `stable` | a moving tag; pin a version to make the render say what runs |
+| `image.digest` | `""` | `sha256:<64 hex>`; renders `repository:tag@digest`. The digest decides what runs, so change it together with the tag: a set digest keeps the old image when a chart upgrade moves the default tag |
 | `image.pullPolicy` | `IfNotPresent` | `Always`, `IfNotPresent` or `Never` |
+| `nameOverride` | `""` | replaces `tailscaled` as the Deployment's name, its `app.kubernetes.io/name` label and selector, and the ServiceAccount's name; a DNS label. Two releases in one namespace need different names, and each router its own `hostname`. Changing it on a live release replaces the Deployment |
 | `serviceAccount.create` | `true` | `false`: the pod uses an existing ServiceAccount of the same name |
-| `serviceAccount.name` | `tailscaled` | non-empty |
+| `serviceAccount.name` | `null` | `null`: the Deployment's name; a string must be non-empty |
 | `serviceAccount.annotations` | `{}` | string values |
-| `podAnnotations`, `podLabels` | `{}` | string values; `app.kubernetes.io/name: tailscaled` is always set and is the selector |
+| `podAnnotations`, `podLabels` | `{}` | string values; `app.kubernetes.io/name` (`tailscaled`, or `nameOverride`) is always set and is the selector |
 | `priorityClassName` | `""` | |
 | `nodeSelector` | `{}` | |
 | `tolerations` | `[]` | |

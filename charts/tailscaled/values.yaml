@@ -8,14 +8,24 @@
 
 replicaCount: 2
 
+# Replaces `tailscaled` as the name of the Deployment, as the value of its
+# `app.kubernetes.io/name` label and selector, and as the ServiceAccount's
+# name. Set it to run a second router in the same namespace. Empty:
+# `tailscaled`.
+nameOverride: ""
+
 image:
   repository: tailscale/tailscale
   tag: "v1.102.4"  # renovate: datasource=docker depName=tailscale/tailscale
+  # Optional pin; renders repository:tag@digest. The digest decides what
+  # runs, so change it together with the tag.
+  digest: ""
   pullPolicy: IfNotPresent
 
 serviceAccount:
   create: true
-  name: tailscaled
+  # null: the same name as the Deployment (`tailscaled`, or nameOverride).
+  name: null
   annotations: {}
 
 # Comma-separated CIDRs to advertise (--advertise-routes). Typically the
