@@ -5,6 +5,11 @@ heading here is a patch cut automatically for dependency bumps alone; its
 GitHub Release lists them. The chart and the Go module are released
 together at every version.
 
+## v1.40.0
+
+- **`charts/tailscaled`: the image can be pinned by digest (additive).** `image.digest` renders `repository:tag@digest`. Unset, the render is unchanged. A set digest decides what runs, so change it together with the tag. See `docs/reference.md`.
+- **`charts/tailscaled`: two routers fit in one namespace (additive).** `nameOverride` replaces `tailscaled` as the name of the Deployment, its selector label and the ServiceAccount. `serviceAccount.name` now defaults to `null`, which means that same name; an empty string is still refused. Without `nameOverride` the render is unchanged. See `docs/reference.md`.
+
 ## v1.39.2
 
 - **`charts/tailscaled`: a router pod that is stopped leaves the tailnet (fix).** A replaced pod stayed in the tailnet's device list, offline, until Tailscale removed it, and an alert on offline routers fired for it. `TS_STATE_DIR` is now empty, so `tailscaled` keeps its state in memory (`--state=mem:`), registers as an ephemeral node and logs out when it is stopped. A crashed or lost router runs nothing, so it is still listed offline. A container restarted in the same pod now joins as a new node instead of reusing its state. Upgrading rolls the pods; the pods replaced by that first rollout still run the old settings, so they are listed offline one last time. See `docs/safety.md`.
